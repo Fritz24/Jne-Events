@@ -175,8 +175,8 @@ export default function FinanceManager() {
       }
     });
 
-    // PayUnit fee: 3% on online transactions
-    const payunitFees = Math.round(onlineRevenue * 0.03);
+    // PayUnit fee: 5% on online transactions
+    const payunitFees = Math.round(onlineRevenue * 0.05);
     const netRevenue = grossRevenue - payunitFees;
 
     // Rental pipeline value
@@ -230,7 +230,7 @@ export default function FinanceManager() {
       const price = Number(b.tier_price) || 0;
       const m = (b.payment_method || "").toUpperCase();
       const isOnline = m.includes("ORANGE") || m.includes("MTN") || m.includes("MOMO") || m.includes("CARD") || m === "ONLINE";
-      const fee = (isConfirmed && isOnline) ? Math.round(price * 0.03) : 0;
+      const fee = (isConfirmed && isOnline) ? Math.round(price * 0.05) : 0;
       const net = isConfirmed ? price - fee : 0;
 
       return [
@@ -498,7 +498,7 @@ export default function FinanceManager() {
 
           <div className="pt-3 border-t border-white/10 flex items-center justify-between text-xs text-white/40">
             <span>Average Spending / Ticket: <strong className="text-white">{financialSummary.avgTicketPrice.toLocaleString()} XAF</strong></span>
-            <span>Gateway Cut: <strong className="text-red-400 font-mono">3%</strong></span>
+            <span>Gateway Cut: <strong className="text-red-400 font-mono">5%</strong></span>
           </div>
         </div>
 
@@ -580,7 +580,7 @@ export default function FinanceManager() {
                 <th className="py-3.5">Event</th>
                 <th className="py-3.5">Channel</th>
                 <th className="py-3.5 text-right">Gross</th>
-                <th className="py-3.5 text-right">Fee (3%)</th>
+                <th className="py-3.5 text-right">Fee (5%)</th>
                 <th className="py-3.5 text-right">Net Yield</th>
                 <th className="py-3.5 pr-4 text-center">Status</th>
               </tr>
@@ -598,7 +598,7 @@ export default function FinanceManager() {
                   const price = Number(b.tier_price) || 0;
                   const m = (b.payment_method || "").toUpperCase();
                   const isOnline = m.includes("ORANGE") || m.includes("MTN") || m.includes("MOMO") || m.includes("CARD") || m === "ONLINE";
-                  const fee = (isConfirmed && isOnline) ? Math.round(price * 0.03) : 0;
+                  const fee = (isConfirmed && isOnline) ? Math.round(price * 0.05) : 0;
                   const net = isConfirmed ? price - fee : 0;
 
                   // Channel badge styling

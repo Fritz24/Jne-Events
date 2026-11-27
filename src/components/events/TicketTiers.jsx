@@ -234,8 +234,8 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
     s + dynamicAddons.reduce((as, a) => as + (addonQty[`${i}_${a.id}`] || 0) * a.price, 0), 0);
 
   const subtotal = ticketPrice + addonPrice;
-  // 3% transaction fee on ticket purchases (industry-standard processing fee, displaying amount only)
-  const serviceFee = subtotal > 0 ? Math.round(subtotal * 0.03) : 0;
+  // 5% transaction fee on ticket purchases (industry-standard processing fee, displaying amount only)
+  const serviceFee = subtotal > 0 ? Math.round(subtotal * 0.05) : 0;
   const totalPrice = subtotal + serviceFee;
 
   // Process Payment via Payunit

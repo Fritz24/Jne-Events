@@ -144,8 +144,8 @@ export default function Admin() {
         }
       });
 
-      // PayUnit 3% fee on online mobile money
-      const onlineFees = Math.round(onlineRevenue * 0.03);
+      // PayUnit 5% fee on online mobile money
+      const onlineFees = Math.round(onlineRevenue * 0.05);
       const totalNetRevenue = totalGrossRevenue - onlineFees;
 
       return {
@@ -457,7 +457,7 @@ export default function Admin() {
                       {(bookingStats.totalNetRevenue || 0).toLocaleString()} <span className="text-xs font-sans text-emerald-400/70">XAF</span>
                     </div>
                     <div className="text-[10px] text-white/40 mt-2">
-                      Est. 3% PayUnit fee deducted
+                      Est. 5% PayUnit fee deducted
                     </div>
                   </div>
 
