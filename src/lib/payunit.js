@@ -107,7 +107,7 @@ export async function makeDirectPayment(amount, transactionId, phoneNumber, retu
  * @returns {Promise<object>} The payment status data.
  */
 export async function checkTransactionStatus(transactionId) {
-  const response = await fetch(`/api/payunit-status?transactionId=${transactionId}`, {
+  const response = await fetch(`/api/payunit-status?transactionId=${encodeURIComponent(transactionId)}`, {
     method: "GET",
     headers: { "Content-Type": "application/json" },
   });

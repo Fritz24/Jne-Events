@@ -6,7 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { XCircle, UserCheck, Search, Trash2, Download, RefreshCw, Ticket, Banknote, Calendar } from "lucide-react";
+import { XCircle, UserCheck, Search, Trash2, Download, RefreshCw, Ticket, Banknote, Calendar, CheckCircle2 } from "lucide-react";
 import { countUsedSlots, remainingSlots } from "@/utils/ticketCount";
 import TicketGenerator from "./TicketGenerator";
 import VerticalTicket from "../events/VerticalTicket";
@@ -25,31 +25,43 @@ export default function BookingManager() {
   const [filterStatus, setFilterStatus] = useState("all");
   const [filterEvent, setFilterEvent] = useState("all");
   const [verifyingId, setVerifyingId] = useState(null);
+  const [syncingAll, setSyncingAll] = useState(false);
   const [showTicketModal, setShowTicketModal] = useState(false);
   const [viewingTicketBooking, setViewingTicketBooking] = useState(null);
+
+  const invalidateFinanceAndBookingQueries = () => {
+    qc.invalidateQueries({ queryKey: ["bookings"] });
+    qc.invalidateQueries({ queryKey: ["finance_bookings"] });
+    qc.invalidateQueries({ queryKey: ["booking-stats"] });
+    qc.invalidateQueries({ queryKey: ["bookings_analytics"] });
+  };
 
   const verifyPaymentStatus = async (booking) => {
     setVerifyingId(booking.id);
     try {
-      const response = await fetch(`/api/payunit-status?transactionId=${booking.ticket_id}`);
+      const response = await fetch(`/api/payunit-status?transactionId=${encodeURIComponent(booking.ticket_id)}`);
       const data = await response.json();
-      if (response.ok && data.data?.transaction_status === "SUCCESS") {
+      const payunitStatus = data.data?.transaction_status;
+
+      if (response.ok && payunitStatus === "SUCCESS") {
         const { error } = await supabase
           .from('jne_bookings')
           .update({ status: 'confirmed', failure_reason: null })
           .eq('id', booking.id);
         if (error) throw error;
-        qc.invalidateQueries({ queryKey: ["bookings"] });
+        invalidateFinanceAndBookingQueries();
         alert(`Payment verified successfully! Status updated to Confirmed for ${booking.attendee_name}.`);
+      } else if (payunitStatus === "PENDING" || payunitStatus === "INITIATED") {
+        alert(`Payment is still ${payunitStatus} on PayUnit for ${booking.attendee_name}. Please check again shortly.`);
       } else {
-        const payunitStatus = data.data?.transaction_status || "FAILED";
-        // Update database to reflect terminal failure status if it is returned as FAILED or CANCELLED
-        if (payunitStatus === "FAILED" || payunitStatus === "CANCELLED") {
+        const resolvedStatus = payunitStatus || "FAILED";
+        // Update database to reflect terminal failure status if returned as FAILED or CANCELLED
+        if (resolvedStatus === "FAILED" || resolvedStatus === "CANCELLED") {
           const reason = data.data?.message || data.message || "Payment status check returned failure.";
           const { error: dbErr } = await supabase
             .from('jne_bookings')
             .update({ 
-              status: payunitStatus.toLowerCase(),
+              status: resolvedStatus.toLowerCase(),
               failure_reason: reason
             })
             .eq('id', booking.id);
@@ -58,18 +70,87 @@ export default function BookingManager() {
             // Fallback if column does not exist
             await supabase
               .from('jne_bookings')
-              .update({ status: payunitStatus.toLowerCase() })
+              .update({ status: resolvedStatus.toLowerCase() })
               .eq('id', booking.id);
           }
-          qc.invalidateQueries({ queryKey: ["bookings"] });
+          invalidateFinanceAndBookingQueries();
         }
-        alert(`Payment verification failed: Status on PayUnit is ${payunitStatus}. Reason: ${data.data?.message || data.message || "None specified"}`);
+        alert(`Payment verification result: Status on PayUnit is ${resolvedStatus}. Reason: ${data.data?.message || data.message || "None specified"}`);
       }
     } catch (err) {
       console.error(err);
       alert("Error verifying payment: " + err.message);
     } finally {
       setVerifyingId(null);
+    }
+  };
+
+  const syncAllPayunitPayments = async () => {
+    const thirtyDaysAgo = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    const candidates = bookings.filter((b) => {
+      if (b.status === "confirmed" || b.status === "checked_in") return false;
+      if (!b.ticket_id || b.ticket_id.includes("-")) return false;
+      const m = (b.payment_method || "").toUpperCase();
+      if (m === "FREE" || m === "MANUAL" || m === "MANUAL_CASH" || m === "COMPLIMENTARY") return false;
+      const isPending = b.status === "pending";
+      const isTimedOut = (b.failure_reason || "").toLowerCase().includes("timed out");
+      const isRecent = b.created_date ? new Date(b.created_date).getTime() >= thirtyDaysAgo : false;
+      return isPending || isTimedOut || isRecent;
+    });
+
+    if (candidates.length === 0) {
+      alert("No pending or recent unconfirmed PayUnit bookings to sync.");
+      return;
+    }
+
+    setSyncingAll(true);
+    let confirmedCount = 0;
+    let failedCount = 0;
+    let pendingCount = 0;
+
+    try {
+      for (const b of candidates) {
+        try {
+          const response = await fetch(`/api/payunit-status?transactionId=${encodeURIComponent(b.ticket_id)}`);
+          const data = await response.json();
+          const st = data.data?.transaction_status;
+
+          if (response.ok && st === "SUCCESS") {
+            const { error } = await supabase
+              .from('jne_bookings')
+              .update({ status: 'confirmed', failure_reason: null })
+              .eq('id', b.id);
+            if (!error) confirmedCount++;
+          } else if (st === "FAILED" || st === "CANCELLED") {
+            if (b.status === "pending") {
+              const nextStatus = st === "CANCELLED" ? "cancelled" : "failed";
+              const reason = data.data?.message || data.message || "Transaction failed or was cancelled.";
+              const { error: dbErr } = await supabase
+                .from('jne_bookings')
+                .update({ status: nextStatus, failure_reason: reason })
+                .eq('id', b.id);
+              if (dbErr) {
+                await supabase.from('jne_bookings').update({ status: nextStatus }).eq('id', b.id);
+              }
+            }
+            failedCount++;
+          } else {
+            pendingCount++;
+          }
+        } catch (err) {
+          console.error("Sync error for", b.ticket_id, err);
+        }
+      }
+
+      invalidateFinanceAndBookingQueries();
+      alert(
+        `PayUnit Sync complete (${candidates.length} checked):\n` +
+        `• Confirmed: ${confirmedCount}\n` +
+        `• Failed/Cancelled: ${failedCount}\n` +
+        `• Still Pending/Unknown: ${pendingCount}`
+      );
+    } finally {
+      setSyncingAll(false);
     }
   };
 
@@ -100,9 +181,12 @@ export default function BookingManager() {
 
   const updateStatus = useMutation({
     mutationFn: async ({ id, status }) => {
+      const payload = (status === "confirmed" || status === "checked_in")
+        ? { status, failure_reason: null }
+        : { status };
       const { error } = await supabase
         .from('jne_bookings')
-        .update({ status })
+        .update(payload)
         .eq('id', id);
       if (error) throw error;
     },
@@ -111,7 +195,9 @@ export default function BookingManager() {
       await qc.cancelQueries({ queryKey: ["bookings"] });
       const previous = qc.getQueryData(["bookings"]);
       if (previous) {
-        const updated = previous.map(b => b.id === id ? { ...b, status } : b);
+        const updated = previous.map(b => b.id === id
+          ? { ...b, status, failure_reason: (status === "confirmed" || status === "checked_in") ? null : b.failure_reason }
+          : b);
         qc.setQueryData(["bookings"], updated);
         try {
           localStorage.setItem("jne_cached_admin_bookings", JSON.stringify(updated));
@@ -124,7 +210,7 @@ export default function BookingManager() {
         qc.setQueryData(["bookings"], context.previous);
       }
     },
-    onSettled: () => qc.invalidateQueries({ queryKey: ["bookings"] }),
+    onSettled: () => invalidateFinanceAndBookingQueries(),
   });
 
   const deleteBooking = useMutation({
@@ -342,57 +428,71 @@ export default function BookingManager() {
         ))}
       </div>
 
-      {/* Filters */}
-      <div className="flex flex-col sm:flex-row gap-3">
-        <div className="relative flex-1">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-white/30" />
-          <Input
-            value={search}
-            onChange={e => setSearch(e.target.value)}
-            placeholder="Search by name, ticket ID or event..."
-            className="pl-9 bg-white/5 border-white/10 text-white placeholder:text-white/30"
-          />
+      {/* Filters & Actions */}
+      <div className="space-y-3">
+        <div className="flex flex-col sm:flex-row gap-3">
+          <div className="relative flex-1 min-w-[200px]">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-white/30" />
+            <Input
+              value={search}
+              onChange={e => setSearch(e.target.value)}
+              placeholder="Search by name, ticket ID or event..."
+              className="pl-9 bg-white/5 border-white/10 text-white placeholder:text-white/30"
+            />
+          </div>
+          <Select value={filterEvent} onValueChange={setFilterEvent}>
+            <SelectTrigger className="bg-white/5 border-white/10 text-white w-full sm:w-72 md:w-80 text-left">
+              <SelectValue placeholder="All Events (All Dates)" />
+            </SelectTrigger>
+            <SelectContent className="max-h-80 bg-[#14141c] border-white/10 text-white">
+              <SelectItem value="all">All Events (All Dates)</SelectItem>
+              {eventOptions.map(opt => (
+                <SelectItem key={opt.id} value={opt.id}>
+                  {opt.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <Select value={filterStatus} onValueChange={setFilterStatus}>
+            <SelectTrigger className="bg-white/5 border-white/10 text-white w-full sm:w-40">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All Statuses</SelectItem>
+              {Object.entries(STATUS_CONFIG).map(([key, cfg]) => (
+                <SelectItem key={key} value={key}>{cfg.label}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
         </div>
-        <Select value={filterEvent} onValueChange={setFilterEvent}>
-          <SelectTrigger className="bg-white/5 border-white/10 text-white w-full sm:w-80 md:w-96 text-left">
-            <SelectValue placeholder="All Events (All Dates)" />
-          </SelectTrigger>
-          <SelectContent className="max-h-80 bg-[#14141c] border-white/10 text-white">
-            <SelectItem value="all">All Events (All Dates)</SelectItem>
-            {eventOptions.map(opt => (
-              <SelectItem key={opt.id} value={opt.id}>
-                {opt.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        <Select value={filterStatus} onValueChange={setFilterStatus}>
-          <SelectTrigger className="bg-white/5 border-white/10 text-white w-full sm:w-40">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">All Statuses</SelectItem>
-            {Object.entries(STATUS_CONFIG).map(([key, cfg]) => (
-              <SelectItem key={key} value={key}>{cfg.label}</SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        <Button
-          type="button"
-          onClick={() => setShowTicketModal(true)}
-          className="bg-emerald-600 hover:bg-emerald-500 text-white gap-2 shrink-0 border border-emerald-500/20 shadow-md"
-        >
-          <Ticket className="w-4 h-4" />
-          + Manual Ticket
-        </Button>
-        <Button
-          type="button"
-          onClick={downloadCSV}
-          className="bg-violet-600 hover:bg-violet-500 text-white gap-2 shrink-0 border border-violet-500/20 shadow-md"
-        >
-          <Download className="w-4 h-4" />
-          Export CSV
-        </Button>
+
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <Button
+            type="button"
+            onClick={syncAllPayunitPayments}
+            disabled={syncingAll}
+            className="bg-amber-600 hover:bg-amber-500 text-white gap-2 shrink-0 border border-amber-500/20 shadow-md"
+          >
+            <RefreshCw className={`w-4 h-4 ${syncingAll ? "animate-spin" : ""}`} />
+            {syncingAll ? "Syncing..." : "Sync PayUnit"}
+          </Button>
+          <Button
+            type="button"
+            onClick={() => setShowTicketModal(true)}
+            className="bg-emerald-600 hover:bg-emerald-500 text-white gap-2 shrink-0 border border-emerald-500/20 shadow-md"
+          >
+            <Ticket className="w-4 h-4" />
+            + Manual Ticket
+          </Button>
+          <Button
+            type="button"
+            onClick={downloadCSV}
+            className="bg-violet-600 hover:bg-violet-500 text-white gap-2 shrink-0 border border-violet-500/20 shadow-md"
+          >
+            <Download className="w-4 h-4" />
+            Export CSV
+          </Button>
+        </div>
       </div>
 
       {/* Table */}
@@ -507,16 +607,31 @@ export default function BookingManager() {
                           </Button>
                         )}
                         {b.status !== "confirmed" && b.status !== "checked_in" && (
-                          <Button
-                            size="icon"
-                            variant="ghost"
-                            title="Verify Payment Status"
-                            disabled={verifyingId === b.id}
-                            onClick={() => verifyPaymentStatus(b)}
-                            className="w-7 h-7 text-violet-400/60 hover:text-violet-400 hover:bg-violet-500/10"
-                          >
-                            <RefreshCw className={`w-3.5 h-3.5 ${verifyingId === b.id ? "animate-spin" : ""}`} />
-                          </Button>
+                          <>
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              title="Verify Payment Status on PayUnit"
+                              disabled={verifyingId === b.id}
+                              onClick={() => verifyPaymentStatus(b)}
+                              className="w-7 h-7 text-violet-400/70 hover:text-violet-300 hover:bg-violet-500/10"
+                            >
+                              <RefreshCw className={`w-3.5 h-3.5 ${verifyingId === b.id ? "animate-spin" : ""}`} />
+                            </Button>
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              title="Manually Confirm Payment"
+                              onClick={() => {
+                                if (window.confirm(`Manually mark ${b.attendee_name} (${b.ticket_id}) as Confirmed?`)) {
+                                  updateStatus.mutate({ id: b.id, status: "confirmed" });
+                                }
+                              }}
+                              className="w-7 h-7 text-blue-400/70 hover:text-blue-300 hover:bg-blue-500/10"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                            </Button>
+                          </>
                         )}
                         {b.status !== "checked_in" && (
                           <Button

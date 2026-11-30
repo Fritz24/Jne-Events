@@ -1,3 +1,5 @@
+import { createClient } from "@supabase/supabase-js";
+
 export const config = {
   api: { bodyParser: true },
 };
@@ -45,15 +47,21 @@ export default async function handler(req, res) {
   }
 
   try {
-    const upstream = await fetch(`${baseUrl}/api/gateway/paymentstatus/${transactionId}`, {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000);
+
+    const upstream = await fetch(`${baseUrl}/api/gateway/paymentstatus/${encodeURIComponent(transactionId)}`, {
       method: "GET",
       headers: {
         "Content-Type": "application/json",
         "Authorization": authHeader,
         "x-api-key": apiKey,
         "mode": mode
-      }
+      },
+      signal: controller.signal
     });
+
+    clearTimeout(timeout);
 
     const text = await upstream.text();
     let data;
@@ -61,6 +69,35 @@ export default async function handler(req, res) {
       data = text ? JSON.parse(text) : {};
     } catch {
       data = { message: text || "Invalid response from Payunit paymentstatus", status: "FAILED" };
+    }
+
+    // Server-side reconciliation: if PayUnit confirms SUCCESS, ensure Supabase booking is confirmed
+    if (upstream.ok && data?.data?.transaction_status === "SUCCESS") {
+      try {
+        const supabaseUrl = cleanEnvVar(process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL);
+        const supabaseKey =
+          cleanEnvVar(process.env.SUPABASE_SERVICE_ROLE_KEY) ||
+          cleanEnvVar(process.env.VITE_SUPABASE_SERVICE_ROLE_KEY) ||
+          cleanEnvVar(process.env.VITE_SUPABASE_ANON_KEY);
+
+        if (supabaseUrl && supabaseKey) {
+          const supabase = createClient(supabaseUrl, supabaseKey);
+          const { data: booking } = await supabase
+            .from("jne_bookings")
+            .select("id, status")
+            .eq("ticket_id", transactionId)
+            .maybeSingle();
+
+          if (booking && booking.status !== "checked_in" && booking.status !== "confirmed") {
+            await supabase
+              .from("jne_bookings")
+              .update({ status: "confirmed", failure_reason: null })
+              .eq("id", booking.id);
+          }
+        }
+      } catch (syncErr) {
+        console.warn("PayUnit status server-side sync warning:", syncErr.message);
+      }
     }
 
     return res.status(upstream.status).json(data);

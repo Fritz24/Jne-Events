@@ -9,6 +9,7 @@ import { useLocalized } from "@/lib/LanguageContext";
 import SEO from "@/components/common/SEO";
 import { formatLocalizedDate } from "@/lib/localize";
 import { getLocalTickets, saveLocalTicket } from "@/lib/tickets";
+import { checkTransactionStatus } from "@/lib/payunit";
 import VerticalTicket from "@/components/events/VerticalTicket";
 
 export default function Tickets() {
@@ -39,7 +40,8 @@ export default function Tickets() {
       let query = supabase
         .from('jne_bookings')
         .select('*')
-        .in('status', ['confirmed', 'checked_in']);
+        .in('status', ['confirmed', 'checked_in', 'pending', 'failed'])
+        .order('created_date', { ascending: false });
 
       if (cleanDigits.length >= 8) {
         const last9 = cleanDigits.slice(-9);
@@ -51,19 +53,52 @@ export default function Tickets() {
       const { data, error } = await query;
       if (error) throw error;
 
-      if (!data || data.length === 0) {
+      const allMatches = data || [];
+      const confirmedMatches = allMatches.filter(
+        (b) => b.status === 'confirmed' || b.status === 'checked_in'
+      );
+
+      // Reconcile any recent pending/failed online bookings directly with PayUnit
+      const unconfirmedOnline = allMatches
+        .filter((b) => {
+          if (b.status !== 'pending' && b.status !== 'failed') return false;
+          if (!b.ticket_id || b.ticket_id.includes('-')) return false;
+          const m = (b.payment_method || '').toUpperCase();
+          return m !== 'FREE' && m !== 'MANUAL' && m !== 'MANUAL_CASH' && m !== 'COMPLIMENTARY';
+        })
+        .slice(0, 5);
+
+      for (const candidate of unconfirmedOnline) {
+        try {
+          const statusData = await checkTransactionStatus(candidate.ticket_id);
+          if (statusData?.transaction_status === 'SUCCESS') {
+            await supabase
+              .from('jne_bookings')
+              .update({ status: 'confirmed', failure_reason: null })
+              .eq('id', candidate.id);
+            confirmedMatches.push({ ...candidate, status: 'confirmed', failure_reason: null });
+          }
+        } catch (verifyErr) {
+          console.warn('Could not verify unconfirmed ticket:', candidate.ticket_id, verifyErr);
+        }
+      }
+
+      if (confirmedMatches.length === 0) {
+        const hasPending = allMatches.some((b) => b.status === 'pending');
         setLookupResult({
           type: "not_found",
-          message: "No confirmed tickets found for that phone number or ticket ID. If you just paid, please check with the organizer or try again shortly."
+          message: hasPending
+            ? "We found a pending payment, but Mobile Money hasn't confirmed it yet. Please wait a minute and search again, or contact support with your payment screenshot."
+            : "No confirmed tickets found for that phone number or ticket ID. If you just paid, please check with the organizer or try again shortly."
         });
       } else {
-        data.forEach((booking) => {
+        confirmedMatches.forEach((booking) => {
           saveLocalTicket(booking);
         });
         setLocalTickets(getLocalTickets());
         setLookupResult({
           type: "success",
-          message: `Found ${data.length} confirmed ticket${data.length > 1 ? "s" : ""}! Successfully loaded and saved to your device.`
+          message: `Found ${confirmedMatches.length} confirmed ticket${confirmedMatches.length > 1 ? "s" : ""}! Successfully loaded and saved to your device.`
         });
         setLookupQuery("");
       }

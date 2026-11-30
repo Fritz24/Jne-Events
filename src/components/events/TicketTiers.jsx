@@ -88,16 +88,32 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
   const [phoneNumber, setPhoneNumber] = useState("");
   const [selectedGateway, setSelectedGateway] = useState(""); // "CM_MTNMOMO" | "CM_ORANGE"
   const [attendeeName, setAttendeeName] = useState("");
-  const [payState, setPayState] = useState("idle"); // idle, processing, polling, success, error
+  const [payState, setPayState] = useState("idle"); // idle, processing, polling, awaiting_confirmation, success, error
   const [payError, setPayError] = useState("");
+  const [statusNotice, setStatusNotice] = useState("");
+  const [isCheckingStatus, setIsCheckingStatus] = useState(false);
   const [finalTicket, setFinalTicket] = useState(null);
   const [finalBooking, setFinalBooking] = useState(null);
   const pollingIntervalRef = useRef(null);
+  const pollingActiveRef = useRef(false);
+  const pollingCleanupRef = useRef(null);
 
-  // Cleanup interval on unmount
+  const stopPolling = () => {
+    pollingActiveRef.current = false;
+    if (pollingIntervalRef.current) {
+      clearTimeout(pollingIntervalRef.current);
+      pollingIntervalRef.current = null;
+    }
+    if (pollingCleanupRef.current) {
+      pollingCleanupRef.current();
+      pollingCleanupRef.current = null;
+    }
+  };
+
+  // Cleanup polling on unmount
   useEffect(() => {
     return () => {
-      if (pollingIntervalRef.current) clearInterval(pollingIntervalRef.current);
+      stopPolling();
     };
   }, []);
 
@@ -189,7 +205,7 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
           setIsModalOpen(true);
           setFinalBooking(booking);
 
-          if (booking.status === "confirmed") {
+          if (booking.status === "confirmed" || booking.status === "checked_in") {
             saveLocalTicket(booking, event);
             setPayState("success");
             setCheckoutStep("success");
@@ -200,9 +216,18 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
             setCheckoutStep("polling");
             pollTransaction(booking.ticket_id, booking.id, booking.ticket_id);
           } else {
+            // Verify with PayUnit before showing failure in case payment succeeded after timeout
+            try {
+              const statusData = await checkTransactionStatus(booking.ticket_id);
+              if (statusData?.transaction_status === "SUCCESS") {
+                await confirmPaidBooking(booking.id, booking.ticket_id);
+                return;
+              }
+            } catch (stErr) {}
+
             setPayState("error");
             setCheckoutStep("billing");
-            setPayError(t.transactionFailed || "Transaction failed.");
+            setPayError(booking.failure_reason || t.transactionFailed || "Transaction failed.");
             try { localStorage.removeItem("jne_pending_transaction"); } catch (e) {}
           }
         } catch (err) {
@@ -381,23 +406,26 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
         console.warn("Could not save pending transaction:", storageErr);
       }
 
-      // Create return URL
+      // Create return URL & server-to-server webhook URL
       const returnUrl = new URL(window.location.href);
       returnUrl.searchParams.set("transaction_id", booking.ticket_id);
       returnUrl.searchParams.set("booking_id", booking.id);
       
       let returnUrlStr = "";
+      let notifyUrlStr = "";
       if (returnUrl.hostname === "localhost" || returnUrl.hostname === "127.0.0.1") {
         returnUrl.protocol = "https:";
         returnUrl.host = "jneevents.bookontransapp.com";
         returnUrlStr = returnUrl.toString();
+        notifyUrlStr = "https://jneevents.bookontransapp.com/api/payunit-webhook";
       } else {
         returnUrl.protocol = "https:";
         returnUrlStr = returnUrl.toString();
+        notifyUrlStr = `${returnUrl.origin}/api/payunit-webhook`;
       }
       
       // Step 1: Initialize transaction - registers transaction under our custom ID
-      const initResult = await initializePayment(totalPrice, booking.ticket_id, returnUrlStr);
+      const initResult = await initializePayment(totalPrice, booking.ticket_id, returnUrlStr, notifyUrlStr);
 
       if (selectedGateway === "CARD") {
         // Redirect to PayUnit's secure card processing hosted page
@@ -413,7 +441,8 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
       })();
 
       try {
-        await makeDirectPayment(totalPrice, booking.ticket_id, formattedPhone, returnUrlStr, selectedGateway);
+        await makeDirectPayment(totalPrice, booking.ticket_id, formattedPhone, returnUrlStr, selectedGateway, notifyUrlStr);
+        setStatusNotice("");
         setPayState("polling");
         setCheckoutStep("polling");
         pollTransaction(booking.ticket_id, booking.id, booking.ticket_id);
@@ -465,82 +494,180 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
     }
   };
 
+  const confirmPaidBooking = async (bookingId, ticketId) => {
+    stopPolling();
+    try { localStorage.removeItem("jne_pending_transaction"); } catch (e) {}
+
+    await supabase.from('jne_bookings').update({ status: 'confirmed', failure_reason: null }).eq('id', bookingId);
+
+    const { data: updatedBooking } = await supabase
+      .from('jne_bookings')
+      .select('*')
+      .eq('id', bookingId)
+      .single();
+
+    if (updatedBooking) {
+      saveLocalTicket(updatedBooking, event);
+      setFinalBooking(updatedBooking);
+    }
+
+    setFinalTicket(ticketId);
+    setStatusNotice("");
+    setPayError("");
+    setPayState("success");
+    setCheckoutStep("success");
+    logAnalyticsEvent("ticket_purchased", event.id, event.title);
+  };
+
   const pollTransaction = (reference, bookingId, ticketId) => {
-    if (pollingIntervalRef.current) clearInterval(pollingIntervalRef.current);
-    let attempts = 0;
-    pollingIntervalRef.current = setInterval(async () => {
-      attempts++;
+    stopPolling();
+    pollingActiveRef.current = true;
+
+    const maxDurationMs = 5 * 60 * 1000; // 5 minutes active polling window
+    const pollDelayMs = 4000;
+    const startedAt = Date.now();
+    let inFlight = false;
+
+    const runCheck = async () => {
+      if (!pollingActiveRef.current || inFlight) return;
+      inFlight = true;
+
       try {
         const statusData = await checkTransactionStatus(reference);
-        if (statusData.transaction_status === "SUCCESS") {
-          clearInterval(pollingIntervalRef.current);
+        if (!pollingActiveRef.current) return;
+
+        if (statusData?.transaction_status === "SUCCESS") {
+          await confirmPaidBooking(bookingId, ticketId);
+          return;
+        }
+
+        if (statusData?.transaction_status === "FAILED" || statusData?.transaction_status === "CANCELLED") {
+          stopPolling();
           try { localStorage.removeItem("jne_pending_transaction"); } catch (e) {}
 
-          await supabase.from('jne_bookings').update({ status: 'confirmed', failure_reason: null }).eq('id', bookingId);
-          
-          supabase.from('jne_bookings').select('*').eq('id', bookingId).single()
-            .then(({ data: updatedBooking }) => {
-               if (updatedBooking) {
-                 saveLocalTicket(updatedBooking, event);
-                 setFinalBooking(updatedBooking);
-               }
-            });
-
-          setFinalTicket(ticketId);
-          setPayState("success");
-          setCheckoutStep("success");
-          logAnalyticsEvent("ticket_purchased", event.id, event.title);
-        } else if (statusData.transaction_status === "FAILED" || statusData.transaction_status === "CANCELLED") {
-          clearInterval(pollingIntervalRef.current);
-          try { localStorage.removeItem("jne_pending_transaction"); } catch (e) {}
-
+          const nextStatus = statusData.transaction_status === "CANCELLED" ? "cancelled" : "failed";
           const updatePayload = {
-            status: 'failed',
+            status: nextStatus,
             failure_reason: statusData.message || "Transaction failed or was cancelled."
           };
           const { error: dbErr } = await supabase.from('jne_bookings').update(updatePayload).eq('id', bookingId);
           if (dbErr) {
-            await supabase.from('jne_bookings').update({ status: 'failed' }).eq('id', bookingId);
+            await supabase.from('jne_bookings').update({ status: nextStatus }).eq('id', bookingId);
           }
-          setPayError(t.transactionFailed || "Transaction failed or was cancelled.");
+          setStatusNotice("");
+          setPayError(statusData.message || t.transactionFailed || "Transaction failed or was cancelled.");
           setPayState("error");
           setCheckoutStep("billing");
+          return;
         }
       } catch (err) {
         console.error("Polling error:", err);
+      } finally {
+        inFlight = false;
       }
 
-      if (attempts >= 40) { // 2 mins max
-         clearInterval(pollingIntervalRef.current);
-         try { localStorage.removeItem("jne_pending_transaction"); } catch (e) {}
+      if (!pollingActiveRef.current) return;
 
-         const updatePayload = {
-           status: 'failed',
-           failure_reason: "Transaction timed out after 2 minutes."
-         };
-         const { error: dbErr } = await supabase.from('jne_bookings').update(updatePayload).eq('id', bookingId);
-         if (dbErr) {
-           await supabase.from('jne_bookings').update({ status: 'failed' }).eq('id', bookingId);
-         }
-         setPayError(t.transactionTimeout || "Transaction timed out. Please try again.");
-         setPayState("error");
-         setCheckoutStep("billing");
+      if (Date.now() - startedAt >= maxDurationMs) {
+        // IMPORTANT: Do NOT mark a still-PENDING transaction as failed in the database!
+        // Mobile money confirmations (especially Orange Money / MTN MoMo) can settle after several minutes.
+        // Keep booking as 'pending' and keep localStorage recovery intact so webhook / manual check / My Tickets can confirm it.
+        stopPolling();
+        setPayState("awaiting_confirmation");
+        setStatusNotice(
+          "Still waiting for confirmation from Mobile Money. If you already approved the prompt on your phone, tap 'Check Payment Status' below or retrieve your ticket anytime in 'My Tickets' — please do not pay twice."
+        );
+        return;
       }
-    }, 3000);
+
+      pollingIntervalRef.current = setTimeout(runCheck, pollDelayMs);
+    };
+
+    // Immediately re-check when customer returns from USSD dialer / backgrounded app
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible" && pollingActiveRef.current && !inFlight) {
+        if (pollingIntervalRef.current) clearTimeout(pollingIntervalRef.current);
+        runCheck();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    pollingCleanupRef.current = () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+
+    // Start first check after short delay
+    pollingIntervalRef.current = setTimeout(runCheck, 3000);
+  };
+
+  const handleManualVerify = async () => {
+    if (!finalBooking?.ticket_id || isCheckingStatus) return;
+    setIsCheckingStatus(true);
+    setStatusNotice("");
+    try {
+      const statusData = await checkTransactionStatus(finalBooking.ticket_id);
+      if (statusData?.transaction_status === "SUCCESS") {
+        await confirmPaidBooking(finalBooking.id, finalBooking.ticket_id);
+        return;
+      }
+      if (statusData?.transaction_status === "FAILED" || statusData?.transaction_status === "CANCELLED") {
+        stopPolling();
+        try { localStorage.removeItem("jne_pending_transaction"); } catch (e) {}
+        const nextStatus = statusData.transaction_status === "CANCELLED" ? "cancelled" : "failed";
+        const { error: dbErr } = await supabase
+          .from('jne_bookings')
+          .update({
+            status: nextStatus,
+            failure_reason: statusData.message || "Transaction failed or was cancelled.",
+          })
+          .eq('id', finalBooking.id);
+        if (dbErr) {
+          await supabase.from('jne_bookings').update({ status: nextStatus }).eq('id', finalBooking.id);
+        }
+        setPayError(statusData.message || t.transactionFailed || "Transaction failed or was cancelled.");
+        setPayState("error");
+        setCheckoutStep("billing");
+        return;
+      }
+      setStatusNotice(
+        "Payment is still being processed by your mobile money provider. Please wait a moment and tap 'Check Payment Status' again, or check 'My Tickets' with your phone number."
+      );
+    } catch (err) {
+      console.error("Manual status check error:", err);
+      setStatusNotice("Could not reach the payment gateway right now. Please tap 'Check Payment Status' again in a few seconds.");
+    } finally {
+      setIsCheckingStatus(false);
+    }
   };
 
   const handleCancelPayment = async () => {
-    if (pollingIntervalRef.current) clearInterval(pollingIntervalRef.current);
-    try { localStorage.removeItem("jne_pending_transaction"); } catch (e) {}
-    if (finalBooking?.id) {
+    stopPolling();
+
+    // Always check PayUnit one last time before cancelling so a completed payment is never overwritten
+    if (finalBooking?.id && finalBooking?.ticket_id) {
+      setIsCheckingStatus(true);
       try {
-        await supabase.from('jne_bookings').update({ status: 'cancelled' }).eq('id', finalBooking.id);
-      } catch (dbErr) {
-        console.error("Failed to update booking status to cancelled:", dbErr);
+        const statusData = await checkTransactionStatus(finalBooking.ticket_id);
+        if (statusData?.transaction_status === "SUCCESS") {
+          setIsCheckingStatus(false);
+          await confirmPaidBooking(finalBooking.id, finalBooking.ticket_id);
+          return;
+        }
+        if (statusData?.transaction_status === "FAILED" || statusData?.transaction_status === "CANCELLED") {
+          try { localStorage.removeItem("jne_pending_transaction"); } catch (e) {}
+          await supabase.from('jne_bookings').update({ status: 'cancelled' }).eq('id', finalBooking.id);
+        } else {
+          // Still PENDING on PayUnit: leave booking as pending in DB so webhook or My Tickets can still recover it if user approved PIN
+          setPayError("If you already entered your PIN on your phone, please check 'My Tickets' with your phone number before trying to pay again.");
+        }
+      } catch (checkErr) {
+        console.error("Status check before cancel failed:", checkErr);
+      } finally {
+        setIsCheckingStatus(false);
       }
     }
+
+    setStatusNotice("");
     setPayState("idle");
-    setPayError("");
     setCheckoutStep("billing");
   };
 
@@ -672,9 +799,11 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
             {/* Modal Close Icon */}
             <button
               onClick={() => {
+                stopPolling();
                 setIsModalOpen(false);
                 setCheckoutStep("select");
                 setPayState("idle");
+                setStatusNotice("");
               }}
               className="absolute top-4 right-4 z-50 p-2.5 rounded-full bg-white/5 border border-white/10 text-white/60 hover:text-white hover:bg-white/10 transition-all"
             >
@@ -961,16 +1090,30 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
 
                 {/* STEP 3: Polling for USSD Pin Confirm */}
                 {checkoutStep === "polling" && (
-                  <div className="flex flex-col items-center justify-center py-12 text-center max-w-sm mx-auto space-y-6">
+                  <div className="flex flex-col items-center justify-center py-10 text-center max-w-sm mx-auto space-y-5">
                     <div className="relative">
-                      <div className="w-16 h-16 rounded-full border-4 border-amber-500/20 border-t-amber-500 animate-spin flex items-center justify-center" />
-                      <Loader2 className="w-6 h-6 text-amber-400 animate-pulse absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2" />
+                      <div className={`w-16 h-16 rounded-full border-4 border-amber-500/20 border-t-amber-500 flex items-center justify-center ${payState === "awaiting_confirmation" && !isCheckingStatus ? "" : "animate-spin"}`} />
+                      <Loader2 className={`w-6 h-6 text-amber-400 absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 ${payState === "awaiting_confirmation" && !isCheckingStatus ? "" : "animate-pulse"}`} />
                     </div>
                     
                     <div>
-                      <h4 className="text-white font-bold text-lg tracking-tight mb-2">{t.checkYourPhone || "Check your phone"}</h4>
-                      <p className="text-white/60 text-sm">{t.enterPin || "A USSD payment prompt has been sent. Please enter your mobile money PIN to confirm."}</p>
+                      <h4 className="text-white font-bold text-lg tracking-tight mb-2">
+                        {payState === "awaiting_confirmation"
+                          ? "Awaiting Mobile Money Confirmation"
+                          : (t.checkYourPhone || "Check your phone")}
+                      </h4>
+                      <p className="text-white/60 text-sm">
+                        {payState === "awaiting_confirmation"
+                          ? "Your payment may still be confirming with your mobile network."
+                          : (t.enterPin || "A USSD payment prompt has been sent. Please enter your mobile money PIN to confirm.")}
+                      </p>
                     </div>
+
+                    {statusNotice && (
+                      <p className="text-amber-300 text-xs leading-relaxed bg-amber-500/10 border border-amber-500/25 py-3 px-4 rounded-xl">
+                        {statusNotice}
+                      </p>
+                    )}
 
                     {(() => {
                       const cleanPhone = phoneNumber.replace(/\D/g, '');
@@ -982,13 +1125,31 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
                       return null;
                     })()}
 
-                    <button 
-                      onClick={handleCancelPayment}
-                      className="px-6 py-2.5 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-white/70 hover:text-white text-xs font-semibold transition-all flex items-center gap-2"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                      {t.cancelPayment || "Cancel Payment"}
-                    </button>
+                    <div className="flex flex-col w-full gap-2.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={handleManualVerify}
+                        disabled={isCheckingStatus}
+                        className={`w-full px-6 py-3 rounded-full text-xs font-bold transition-all flex items-center justify-center gap-2 ${
+                          payState === "awaiting_confirmation"
+                            ? "bg-amber-400 hover:bg-amber-300 text-black shadow-lg shadow-amber-500/15"
+                            : "bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300"
+                        }`}
+                      >
+                        {isCheckingStatus && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        {isCheckingStatus ? "Checking PayUnit..." : "I've Paid — Check Payment Status"}
+                      </button>
+
+                      <button 
+                        type="button"
+                        onClick={handleCancelPayment}
+                        disabled={isCheckingStatus}
+                        className="w-full px-6 py-2.5 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-white/70 hover:text-white text-xs font-semibold transition-all flex items-center justify-center gap-2"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        {t.cancelPayment || "Cancel Payment"}
+                      </button>
+                    </div>
                   </div>
                 )}
 
