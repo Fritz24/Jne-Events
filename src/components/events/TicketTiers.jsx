@@ -5,7 +5,7 @@ import { formatLocalizedDate, getLocalizedEventField } from "@/lib/localize";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/lib/supabase";
 import { logAnalyticsEvent } from "../../utils/analytics";
-import { initializePayment, makeDirectPayment, checkTransactionStatus } from "@/lib/payunit";
+import { initializePayment, makeDirectPayment, checkTransactionStatus, formatPayunitError, sanitizeRawPayunitMessage } from "@/lib/payunit";
 import { useLocalized } from "@/lib/LanguageContext";
 import GuestTicket from "./GuestTicket";
 import VerticalTicket from "./VerticalTicket";
@@ -169,7 +169,7 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
 
                 setPayState("error");
                 setCheckoutStep("billing");
-                setPayError(booking.failure_reason || t.transactionFailed || "Transaction failed.");
+                setPayError(formatPayunitError(booking.failure_reason || t.transactionFailed || "Transaction failed.", { lang }));
               }
             });
         } else if (!isRecent) {
@@ -227,7 +227,7 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
 
             setPayState("error");
             setCheckoutStep("billing");
-            setPayError(booking.failure_reason || t.transactionFailed || "Transaction failed.");
+            setPayError(formatPayunitError(booking.failure_reason || t.transactionFailed || "Transaction failed.", { lang }));
             try { localStorage.removeItem("jne_pending_transaction"); } catch (e) {}
           }
         } catch (err) {
@@ -282,6 +282,7 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
     setPayState("processing");
 
     let createdBookingId = null;
+    let createdTicketId = null;
     try {
       // Build a multi-tier display string (e.g. "2x Standard, 1x VIP")
       const tierLabel = tiers
@@ -387,6 +388,7 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
       }
 
       createdBookingId = booking.id;
+      createdTicketId = booking.ticket_id;
       setFinalBooking(booking);
 
       // Save pending transaction to localStorage so refreshes and network drops recover automatically
@@ -452,14 +454,15 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
         // the push was almost certainly already dispatched to the phone by PayUnit / telco!
         // DO NOT mark the booking as failed! Instead, transition to polling mode to verify status.
         const errMsg = (directErr?.message || "").toLowerCase();
-        const isNetworkOrTimeout = !errMsg || 
+        const isHardGatewayDown = errMsg.includes("temporarily unavailable") || errMsg.includes("521");
+        const isNetworkOrTimeout = !isHardGatewayDown && (!errMsg || 
           errMsg.includes("load failed") || 
           errMsg.includes("fetch") || 
           errMsg.includes("timeout") || 
           errMsg.includes("network") || 
           errMsg.includes("504") || 
           errMsg.includes("gateway") ||
-          errMsg.includes("pending");
+          errMsg.includes("pending"));
 
         if (isNetworkOrTimeout) {
           setPayState("polling");
@@ -472,10 +475,31 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
 
     } catch (err) {
       console.error("Payment error:", err);
+
+      let resolvedReason = sanitizeRawPayunitMessage(err?.message || "Payment initialization failed.");
+
+      // When PayUnit makepayment returns a vague rejection (e.g. "Payment request failed."),
+      // check paymentstatus once to capture the real operator reason (e.g. insufficient balance)
+      // or recover if the payment actually succeeded.
+      if (createdBookingId && createdTicketId && resolvedReason.toLowerCase().includes("payment request failed")) {
+        try {
+          const statusData = await checkTransactionStatus(createdTicketId);
+          if (statusData?.transaction_status === "SUCCESS") {
+            await confirmPaidBooking(createdBookingId, createdTicketId);
+            return;
+          }
+          if (statusData?.message) {
+            resolvedReason = sanitizeRawPayunitMessage(statusData.message);
+          }
+        } catch (detailErr) {
+          console.warn("Could not fetch detailed failure reason from PayUnit:", detailErr);
+        }
+      }
+
       if (createdBookingId) {
         const updatePayload = { 
           status: 'failed',
-          failure_reason: err.message || "Payment initialization failed."
+          failure_reason: resolvedReason
         };
         const { error: dbErr } = await supabase.from('jne_bookings').update(updatePayload).eq('id', createdBookingId);
         if (dbErr) {
@@ -485,11 +509,7 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
       }
       try { localStorage.removeItem("jne_pending_transaction"); } catch (e) {}
 
-      let userFriendlyError = err.message || t.paymentError || "Payment initialization failed. Please try again.";
-      if (typeof userFriendlyError === "string" && userFriendlyError.toLowerCase().includes("payment request failed")) {
-        userFriendlyError = "Payment request failed. This usually means you have insufficient funds in your MoMo wallet, the phone number doesn't match the selected provider, or your network requires you to dial a code (like #150*50# for Orange) to authorize payments first.";
-      }
-      setPayError(userFriendlyError);
+      setPayError(formatPayunitError(resolvedReason || t.paymentError || "Payment initialization failed.", { lang }));
       setPayState("error");
     }
   };
@@ -546,16 +566,17 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
           try { localStorage.removeItem("jne_pending_transaction"); } catch (e) {}
 
           const nextStatus = statusData.transaction_status === "CANCELLED" ? "cancelled" : "failed";
+          const rawReason = sanitizeRawPayunitMessage(statusData.message || "Transaction failed or was cancelled.");
           const updatePayload = {
             status: nextStatus,
-            failure_reason: statusData.message || "Transaction failed or was cancelled."
+            failure_reason: rawReason
           };
           const { error: dbErr } = await supabase.from('jne_bookings').update(updatePayload).eq('id', bookingId);
           if (dbErr) {
             await supabase.from('jne_bookings').update({ status: nextStatus }).eq('id', bookingId);
           }
           setStatusNotice("");
-          setPayError(statusData.message || t.transactionFailed || "Transaction failed or was cancelled.");
+          setPayError(formatPayunitError(rawReason || t.transactionFailed, { lang }));
           setPayState("error");
           setCheckoutStep("billing");
           return;
@@ -613,17 +634,18 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
         stopPolling();
         try { localStorage.removeItem("jne_pending_transaction"); } catch (e) {}
         const nextStatus = statusData.transaction_status === "CANCELLED" ? "cancelled" : "failed";
+        const rawReason = sanitizeRawPayunitMessage(statusData.message || "Transaction failed or was cancelled.");
         const { error: dbErr } = await supabase
           .from('jne_bookings')
           .update({
             status: nextStatus,
-            failure_reason: statusData.message || "Transaction failed or was cancelled.",
+            failure_reason: rawReason,
           })
           .eq('id', finalBooking.id);
         if (dbErr) {
           await supabase.from('jne_bookings').update({ status: nextStatus }).eq('id', finalBooking.id);
         }
-        setPayError(statusData.message || t.transactionFailed || "Transaction failed or was cancelled.");
+        setPayError(formatPayunitError(rawReason || t.transactionFailed, { lang }));
         setPayState("error");
         setCheckoutStep("billing");
         return;

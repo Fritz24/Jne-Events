@@ -120,3 +120,156 @@ export async function checkTransactionStatus(transactionId) {
 
   return data.data;
 }
+
+/**
+ * Strips HTML error pages (e.g. Cloudflare 521/502) into a short safe string
+ * suitable for tooltips or database storage.
+ *
+ * @param {string} rawMessage
+ * @returns {string}
+ */
+export function sanitizeRawPayunitMessage(rawMessage) {
+  if (!rawMessage || typeof rawMessage !== "string") return "";
+  const trimmed = rawMessage.trim();
+  if (/<!doctype|<html|<head|<body/i.test(trimmed)) {
+    const codeMatch = trimmed.match(/\b(500|502|503|504|520|521|522|523|524)\b/);
+    return codeMatch
+      ? `PayUnit gateway server error (HTTP ${codeMatch[1]})`
+      : "PayUnit gateway returned an HTML server error page";
+  }
+  return trimmed;
+}
+
+/**
+ * Translates raw PayUnit / Orange Money / MTN MoMo technical error strings into
+ * clear, user-friendly labels for both checkout (EN/FR) and the admin portal.
+ *
+ * @param {string} rawMessage
+ * @param {{ lang?: string, concise?: boolean }} [options]
+ * @returns {string}
+ */
+export function formatPayunitError(rawMessage, { lang = "en", concise = false } = {}) {
+  const cleaned = sanitizeRawPayunitMessage(rawMessage);
+  if (!cleaned) {
+    if (concise) return "Payment failed";
+    return lang === "fr"
+      ? "Le paiement a échoué. Veuillez réessayer."
+      : "Payment failed. Please try again.";
+  }
+
+  const lower = cleaned.toLowerCase();
+
+  // 1. Gateway / Cloudflare outage (521, 502, 503, 504, HTML error page)
+  if (
+    lower.includes("gateway server error") ||
+    lower.includes("html server error") ||
+    lower.includes("web server is down") ||
+    lower.includes("error code 521") ||
+    lower.includes("bad gateway") ||
+    lower.includes("service unavailable") ||
+    lower.includes("payunit proxy failed") ||
+    /\b(502|503|504|520|521|522|523|524)\b/.test(lower)
+  ) {
+    const codeMatch = cleaned.match(/\b(502|503|504|520|521|522|523|524)\b/);
+    const codeSuffix = codeMatch ? ` (${codeMatch[1]})` : "";
+    if (concise) return `PayUnit server unavailable${codeSuffix}`;
+    return lang === "fr"
+      ? "La passerelle de paiement est temporairement indisponible. Aucun montant n'a été débité — veuillez réessayer dans une minute."
+      : "The payment gateway is temporarily unavailable. No money was deducted — please try again in a minute.";
+  }
+
+  // 2. Insufficient balance / Orange Money residual minimum balance / MTN low balance
+  if (
+    lower.includes("residual minimum balance") ||
+    lower.includes("insufficient") ||
+    lower.includes("low balance") ||
+    lower.includes("not enough funds") ||
+    lower.includes("balance limit") ||
+    lower.includes("solde insuffisant")
+  ) {
+    if (concise) return "Insufficient Mobile Money balance";
+    return lang === "fr"
+      ? "Solde Mobile Money insuffisant. Assurez-vous que votre compte couvre le montant total (frais de traitement inclus) et le solde minimum requis, puis réessayez."
+      : "Insufficient Mobile Money balance. Please make sure your wallet covers the full checkout total (including the processing fee and operator minimum balance) and try again.";
+  }
+
+  // 3. Wallet limit reached / transaction not allowed
+  if (
+    lower.includes("limit reached") ||
+    lower.includes("not allowed") ||
+    lower.includes("max limit") ||
+    lower.includes("plafond") ||
+    lower.includes("payer limit") ||
+    lower.includes("payee limit")
+  ) {
+    if (concise) return "Wallet limit reached or not allowed";
+    return lang === "fr"
+      ? "Le plafond de votre compte Mobile Money est atteint ou cette opération n'est pas autorisée. Vérifiez vos limites ou essayez un autre numéro."
+      : "Your Mobile Money wallet limit was reached or this transaction isn't allowed on this account. Please check your limits or try another number.";
+  }
+
+  // 4. Wrong PIN / authorization failed
+  if (
+    lower.includes("wrong pin") ||
+    lower.includes("invalid pin") ||
+    lower.includes("incorrect pin") ||
+    lower.includes("code secret") ||
+    lower.includes("unauthorized") ||
+    lower.includes("not authorized") ||
+    lower.includes("authentication failed")
+  ) {
+    if (concise) return "Wrong PIN or authorization failed";
+    return lang === "fr"
+      ? "Échec de l'autorisation (code PIN incorrect ou non confirmé). Veuillez réessayer en saisissant correctement votre code PIN."
+      : "Payment authorization failed (incorrect PIN or unconfirmed prompt). Please try again and enter your Mobile Money PIN carefully.";
+  }
+
+  // 5. Cancelled or declined by customer
+  if (
+    lower.includes("cancel") ||
+    lower.includes("rejected") ||
+    lower.includes("declined") ||
+    lower.includes("aborted") ||
+    lower.includes("annul") ||
+    lower.includes("refus")
+  ) {
+    if (concise) return "Cancelled or declined by customer";
+    return lang === "fr"
+      ? "Le paiement a été annulé ou refusé sur votre téléphone. Aucun montant n'a été débité — vous pouvez réessayer quand vous voulez."
+      : "Payment was cancelled or declined on your phone. No money was deducted — you can try again whenever you're ready.";
+  }
+
+  // 6. Timeout / expired
+  if (lower.includes("timed out") || lower.includes("timeout") || lower.includes("expired") || lower.includes("expir")) {
+    if (concise) return "Timed out waiting for confirmation";
+    return lang === "fr"
+      ? "Le délai de confirmation a expiré. Si vous avez déjà validé sur votre téléphone, vérifiez « Mes billets » avec votre numéro avant de réessayer."
+      : "Payment confirmation timed out. If you already approved the prompt on your phone, check 'My Tickets' with your phone number before trying again.";
+  }
+
+  // 7. Invalid phone number / wrong operator
+  if (
+    lower.includes("invalid phone") ||
+    lower.includes("invalid number") ||
+    lower.includes("subscriber") ||
+    lower.includes("account not found") ||
+    lower.includes("msisdn") ||
+    lower.includes("does not exist") ||
+    lower.includes("not registered")
+  ) {
+    if (concise) return "Invalid number or wrong operator";
+    return lang === "fr"
+      ? "Ce numéro ne correspond pas à un compte Mobile Money valide pour l'opérateur choisi. Vérifiez le numéro et l'opérateur (MTN / Orange) puis réessayez."
+      : "This phone number doesn't match a valid Mobile Money account for the selected provider. Please check the number and operator (MTN / Orange) and try again.";
+  }
+
+  // 8. Generic PayUnit makepayment rejection
+  if (lower.includes("payment request failed")) {
+    if (concise) return "Rejected by provider (click Verify for details)";
+    return lang === "fr"
+      ? "Le paiement n'a pas pu aboutir. Cela signifie généralement un solde insuffisant pour le montant total (frais inclus), un mauvais opérateur pour ce numéro, ou qu'il faut composer #150*50# (Orange) / *126# (MTN) pour autoriser le paiement."
+      : "Payment request failed. This usually means insufficient balance for the full total (including the processing fee), the wrong provider for this number, or that you need to dial #150*50# (Orange) / *126# (MTN) to authorize payments.";
+  }
+
+  return cleaned;
+}

@@ -87,7 +87,13 @@ export default async function handler(req, res) {
     try {
       data = text ? JSON.parse(text) : {};
     } catch {
-      data = { message: text || "Invalid response from Payunit makepayment", status: "FAILED" };
+      const isHtml = /<!doctype|<html/i.test(text || "");
+      data = {
+        message: isHtml
+          ? `PayUnit gateway temporarily unavailable (HTTP ${upstream.status}).`
+          : (text || "Invalid response from Payunit makepayment"),
+        status: "FAILED"
+      };
     }
 
     return res.status(upstream.status).json(data);

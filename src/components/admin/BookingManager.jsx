@@ -8,6 +8,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { XCircle, UserCheck, Search, Trash2, Download, RefreshCw, Ticket, Banknote, Calendar, CheckCircle2 } from "lucide-react";
 import { countUsedSlots, remainingSlots } from "@/utils/ticketCount";
+import { formatPayunitError, sanitizeRawPayunitMessage } from "@/lib/payunit";
 import TicketGenerator from "./TicketGenerator";
 import VerticalTicket from "../events/VerticalTicket";
 
@@ -55,14 +56,15 @@ export default function BookingManager() {
         alert(`Payment is still ${payunitStatus} on PayUnit for ${booking.attendee_name}. Please check again shortly.`);
       } else {
         const resolvedStatus = payunitStatus || "FAILED";
+        const rawReason = sanitizeRawPayunitMessage(data.data?.message || data.message || "Payment status check returned failure.");
+        const friendlyReason = formatPayunitError(rawReason, { concise: true });
         // Update database to reflect terminal failure status if returned as FAILED or CANCELLED
         if (resolvedStatus === "FAILED" || resolvedStatus === "CANCELLED") {
-          const reason = data.data?.message || data.message || "Payment status check returned failure.";
           const { error: dbErr } = await supabase
             .from('jne_bookings')
             .update({ 
               status: resolvedStatus.toLowerCase(),
-              failure_reason: reason
+              failure_reason: rawReason
             })
             .eq('id', booking.id);
             
@@ -75,7 +77,8 @@ export default function BookingManager() {
           }
           invalidateFinanceAndBookingQueries();
         }
-        alert(`Payment verification result: Status on PayUnit is ${resolvedStatus}. Reason: ${data.data?.message || data.message || "None specified"}`);
+        const detailLine = rawReason && rawReason !== friendlyReason ? `\nProvider detail: ${rawReason}` : "";
+        alert(`PayUnit Status: ${resolvedStatus}\nReason: ${friendlyReason}${detailLine}`);
       }
     } catch (err) {
       console.error(err);
@@ -320,7 +323,7 @@ export default function BookingManager() {
           b.tier_price ?? "",
           b.currency ?? "XAF",
           b.status,
-          b.failure_reason ?? "",
+          b.failure_reason ? formatPayunitError(b.failure_reason, { concise: true }) : "",
           b.created_date ? format(new Date(b.created_date), "yyyy-MM-dd HH:mm") : "",
         ];
       }),
@@ -587,8 +590,11 @@ export default function BookingManager() {
                     <td className="py-3.5 align-top">
                       <Badge className={`${cfg.color} text-xs`}>{cfg.label}</Badge>
                       {b.failure_reason && b.status !== "confirmed" && b.status !== "checked_in" && (
-                        <div className="text-[10px] text-red-400 mt-1 max-w-[140px] leading-tight break-words font-normal" title={b.failure_reason}>
-                          {b.failure_reason}
+                        <div
+                          className="text-[10px] text-red-400 mt-1 max-w-[160px] leading-tight break-words font-normal"
+                          title={sanitizeRawPayunitMessage(b.failure_reason)}
+                        >
+                          {formatPayunitError(b.failure_reason, { concise: true })}
                         </div>
                       )}
                     </td>
