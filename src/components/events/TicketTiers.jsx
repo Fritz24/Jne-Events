@@ -5,7 +5,7 @@ import { formatLocalizedDate, getLocalizedEventField } from "@/lib/localize";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/lib/supabase";
 import { logAnalyticsEvent } from "../../utils/analytics";
-import { initializePayment, makeDirectPayment, checkTransactionStatus, formatPayunitError, sanitizeRawPayunitMessage } from "@/lib/payunit";
+import { initializePayment, makeDirectPayment, checkTransactionStatus, formatPayunitError, sanitizeRawPayunitMessage, normalizeCameroonPhone, detectCameroonGateway } from "@/lib/payunit";
 import { useLocalized } from "@/lib/LanguageContext";
 import GuestTicket from "./GuestTicket";
 import VerticalTicket from "./VerticalTicket";
@@ -90,6 +90,7 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
   const [attendeeName, setAttendeeName] = useState("");
   const [payState, setPayState] = useState("idle"); // idle, processing, polling, awaiting_confirmation, success, error
   const [payError, setPayError] = useState("");
+  const [invalidField, setInvalidField] = useState(""); // "" | "name" | "gateway" | "phone"
   const [statusNotice, setStatusNotice] = useState("");
   const [isCheckingStatus, setIsCheckingStatus] = useState(false);
   const [finalTicket, setFinalTicket] = useState(null);
@@ -97,6 +98,9 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
   const pollingIntervalRef = useRef(null);
   const pollingActiveRef = useRef(false);
   const pollingCleanupRef = useRef(null);
+  const nameInputRef = useRef(null);
+  const gatewaySectionRef = useRef(null);
+  const phoneInputRef = useRef(null);
 
   const stopPolling = () => {
     pollingActiveRef.current = false;
@@ -264,20 +268,54 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
   const totalPrice = subtotal + serviceFee;
 
   // Process Payment via Payunit
-  const handlePayment = async () => {
+  const handlePayment = async ({ forceHostedRedirect = false } = {}) => {
+    if (payState === "processing") return;
+
     if (!attendeeName.trim()) {
-      setPayError(t.enterName || "Please enter the primary attendee's full name");
+      setInvalidField("name");
+      setPayState("idle");
+      setPayError(t.enterName || "Please enter the primary attendee's full name.");
+      nameInputRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+      nameInputRef.current?.focus();
       return;
     }
-    if (!selectedGateway) {
-      setPayError("Please select a payment method (MTN MoMo, Orange Money, or Credit Card).");
+    if (totalPrice > 0 && !forceHostedRedirect && !selectedGateway) {
+      setInvalidField("gateway");
+      setPayState("idle");
+      setPayError(
+        lang === "fr"
+          ? "Veuillez choisir un mode de paiement (MTN MoMo, Orange Money ou Carte bancaire)."
+          : "Please select a payment method (MTN MoMo, Orange Money, or Credit Card)."
+      );
+      gatewaySectionRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
       return;
     }
-    if (totalPrice > 0 && selectedGateway !== "CARD" && !phoneNumber.trim()) {
-      setPayError(t.enterMobileMoney || "Please enter a Mobile Money phone number");
-      return;
+
+    const formattedPhone = normalizeCameroonPhone(phoneNumber);
+    if (totalPrice > 0 && !forceHostedRedirect && selectedGateway !== "CARD") {
+      if (!formattedPhone) {
+        setInvalidField("phone");
+        setPayState("idle");
+        setPayError(t.enterMobileMoney || "Please enter a Mobile Money phone number.");
+        phoneInputRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+        phoneInputRef.current?.focus();
+        return;
+      }
+      if (!/^6\d{8}$/.test(formattedPhone)) {
+        setInvalidField("phone");
+        setPayState("idle");
+        setPayError(
+          lang === "fr"
+            ? "Veuillez entrer un numéro camerounais valide à 9 chiffres (ex. 694 630 503)."
+            : "Please enter a valid 9-digit Cameroon Mobile Money number (e.g. 694 630 503)."
+        );
+        phoneInputRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+        phoneInputRef.current?.focus();
+        return;
+      }
     }
     
+    setInvalidField("");
     setPayError("");
     setPayState("processing");
 
@@ -362,8 +400,8 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
          attendee_name: attendeeName.trim(),
          status: "pending",
          ticket_id: generatedTicketId,
-         phone: phoneNumber.trim(),
-         payment_method: selectedGateway
+         phone: formattedPhone || phoneNumber.trim() || null,
+         payment_method: forceHostedRedirect ? (selectedGateway || "ONLINE") : selectedGateway
       };
 
       let booking;
@@ -374,11 +412,13 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
         .single();
 
       if (dbError) {
-        // Fallback if phone/payment_method columns are not present in supabase table schema yet
-        const { phone, payment_method, ...fallbackPayload } = insertPayload;
+        const isMissingColumn = (dbError.message || "").toLowerCase().includes("column");
+        const retryPayload = isMissingColumn
+          ? (({ phone, payment_method, ...rest }) => rest)(insertPayload)
+          : insertPayload;
         const { data: fbData, error: fbError } = await supabase
           .from('jne_bookings')
-          .insert([fallbackPayload])
+          .insert([retryPayload])
           .select()
           .single();
         if (fbError) throw fbError;
@@ -429,19 +469,13 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
       // Step 1: Initialize transaction - registers transaction under our custom ID
       const initResult = await initializePayment(totalPrice, booking.ticket_id, returnUrlStr, notifyUrlStr);
 
-      if (selectedGateway === "CARD") {
-        // Redirect to PayUnit's secure card processing hosted page
+      if (forceHostedRedirect || selectedGateway === "CARD") {
+        // Redirect to PayUnit's secure hosted payment page (supports Card, MTN MoMo & Orange Money)
         window.location.href = initResult.transactionUrl;
         return;
       }
 
       // Step 2: Push direct MoMo using the SAME custom transaction ID
-      const formattedPhone = (() => {
-        const clean = phoneNumber.replace(/[^0-9]/g, "");
-        // Extract the last 9 digits (standard Cameroon mobile format e.g. 6xxxxxxxx)
-        return clean.length >= 9 ? clean.slice(-9) : clean;
-      })();
-
       try {
         await makeDirectPayment(totalPrice, booking.ticket_id, formattedPhone, returnUrlStr, selectedGateway, notifyUrlStr);
         setStatusNotice("");
@@ -1008,14 +1042,27 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
                        {/* Name Input */}
                        <div className="flex flex-col">
                          <label className="text-xs font-semibold text-white/50 mb-2">
-                           Attendee Name
+                           {t.ticketAttendeeName || "Attendee Name"} <span className="text-red-400">*</span>
                          </label>
                          <input
+                           ref={nameInputRef}
                            type="text"
+                           required
+                           aria-invalid={invalidField === "name"}
                            placeholder={t.ticketNamePlaceholder || "Enter full name"}
                            value={attendeeName}
-                           onChange={(e) => setAttendeeName(e.target.value)}
-                           className="w-full bg-white/5 border border-white/10 rounded-2xl px-4 py-3.5 text-white placeholder:text-white/20 focus:outline-none focus:ring-2 focus:ring-violet-500/40 focus:border-violet-500/40 transition-all font-medium text-base"
+                           onChange={(e) => {
+                             setAttendeeName(e.target.value);
+                             if (invalidField === "name") {
+                               setInvalidField("");
+                               setPayError("");
+                             }
+                           }}
+                           className={`w-full bg-white/5 border rounded-2xl px-4 py-3.5 text-white placeholder:text-white/20 focus:outline-none focus:ring-2 transition-all font-medium text-base ${
+                             invalidField === "name"
+                               ? "border-red-500/70 ring-2 ring-red-500/20 focus:ring-red-500/40 focus:border-red-500"
+                               : "border-white/10 focus:ring-violet-500/40 focus:border-violet-500/40"
+                           }`}
                          />
                        </div>
 
@@ -1040,12 +1087,17 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
                              </div>
                            </div>
 
-                           <div className="flex flex-col">
-                             <label className="text-xs font-semibold text-white/50 mb-2">Payment Method</label>
-                             <div className="grid grid-cols-3 gap-2">
+                           <div ref={gatewaySectionRef} className="flex flex-col">
+                             <label className="text-xs font-semibold text-white/50 mb-2">
+                               Payment Method <span className="text-red-400">*</span>
+                             </label>
+                             <div className={`grid grid-cols-3 gap-2 rounded-2xl transition-all ${invalidField === "gateway" ? "p-1 ring-2 ring-red-500/50 bg-red-500/5" : ""}`}>
                                <button
                                  type="button"
-                                 onClick={() => setSelectedGateway("CM_MTNMOMO")}
+                                 onClick={() => {
+                                   setSelectedGateway("CM_MTNMOMO");
+                                   if (invalidField === "gateway") { setInvalidField(""); setPayError(""); }
+                                 }}
                                  className={`flex items-center justify-center py-3 rounded-2xl border font-bold text-xs transition-all ${
                                    selectedGateway === "CM_MTNMOMO"
                                      ? "bg-[#ffcc00] border-[#ffcc00] text-black shadow-lg"
@@ -1056,7 +1108,10 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
                                </button>
                                <button
                                  type="button"
-                                 onClick={() => setSelectedGateway("CM_ORANGE")}
+                                 onClick={() => {
+                                   setSelectedGateway("CM_ORANGE");
+                                   if (invalidField === "gateway") { setInvalidField(""); setPayError(""); }
+                                 }}
                                  className={`flex items-center justify-center py-3 rounded-2xl border font-bold text-xs transition-all ${
                                    selectedGateway === "CM_ORANGE"
                                      ? "bg-[#ff6600] border-[#ff6600] text-white shadow-lg"
@@ -1067,7 +1122,10 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
                                </button>
                                <button
                                  type="button"
-                                 onClick={() => setSelectedGateway("CARD")}
+                                 onClick={() => {
+                                   setSelectedGateway("CARD");
+                                   if (invalidField === "gateway" || invalidField === "phone") { setInvalidField(""); setPayError(""); }
+                                 }}
                                  className={`flex items-center justify-center py-3 rounded-2xl border font-bold text-xs transition-all ${
                                    selectedGateway === "CARD"
                                      ? "bg-violet-600 border-violet-600 text-white shadow-lg"
@@ -1081,21 +1139,70 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
 
                            {selectedGateway !== "CARD" && (
                              <div className="flex flex-col animate-in fade-in slide-in-from-top-1 duration-200">
-                               <label className="text-xs font-semibold text-white/50 mb-2">Phone Number</label>
+                               <label className="text-xs font-semibold text-white/50 mb-2">
+                                 Phone Number <span className="text-red-400">*</span>
+                               </label>
                                <div className="flex gap-2">
                                  <div className="flex items-center gap-1.5 px-3 py-3.5 bg-white/5 border border-white/10 rounded-2xl text-white/60 font-bold text-sm shrink-0">
                                    🇨🇲 +237
                                  </div>
                                  <div className="relative flex-1">
                                    <input
+                                     ref={phoneInputRef}
                                      type="tel"
+                                     required
+                                     aria-invalid={invalidField === "phone"}
                                      placeholder="6XX XXX XXX"
                                      value={phoneNumber}
-                                     onChange={(e) => setPhoneNumber(e.target.value)}
-                                     className="w-full bg-white/5 border border-white/10 rounded-2xl px-4 py-3.5 text-white placeholder:text-white/20 focus:outline-none focus:ring-2 focus:ring-violet-500/40 focus:border-violet-500/40 transition-all font-medium text-base"
+                                     onChange={(e) => {
+                                       const nextVal = e.target.value;
+                                       setPhoneNumber(nextVal);
+                                       if (invalidField === "phone") {
+                                         setInvalidField("");
+                                         setPayError("");
+                                       }
+                                       const detected = detectCameroonGateway(nextVal);
+                                       if (detected && !selectedGateway) {
+                                         setSelectedGateway(detected);
+                                         if (invalidField === "gateway") {
+                                           setInvalidField("");
+                                           setPayError("");
+                                         }
+                                       }
+                                     }}
+                                     className={`w-full bg-white/5 border rounded-2xl px-4 py-3.5 text-white placeholder:text-white/20 focus:outline-none focus:ring-2 transition-all font-medium text-base ${
+                                       invalidField === "phone"
+                                         ? "border-red-500/70 ring-2 ring-red-500/20 focus:ring-red-500/40 focus:border-red-500"
+                                         : "border-white/10 focus:ring-violet-500/40 focus:border-violet-500/40"
+                                     }`}
                                    />
                                  </div>
                                </div>
+                               {(() => {
+                                 const detected = detectCameroonGateway(phoneNumber);
+                                 if (detected && selectedGateway && selectedGateway !== "CARD" && detected !== selectedGateway) {
+                                   const detectedLabel = detected === "CM_MTNMOMO" ? "MTN MoMo" : "Orange Money";
+                                   return (
+                                     <button
+                                       type="button"
+                                       onClick={() => setSelectedGateway(detected)}
+                                       className="mt-2 text-left text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/25 rounded-xl px-3 py-2 hover:bg-amber-500/15 transition-colors"
+                                     >
+                                       {lang === "fr"
+                                         ? `Ce numéro semble être un numéro ${detectedLabel}. Touchez ici pour passer à ${detectedLabel}.`
+                                         : `This looks like an ${detectedLabel} number. Tap here to switch to ${detectedLabel}.`}
+                                     </button>
+                                   );
+                                 }
+                                 return null;
+                               })()}
+                               {selectedGateway === "CM_ORANGE" && (
+                                 <p className="mt-2 text-[11px] text-white/45 leading-relaxed">
+                                   {lang === "fr"
+                                     ? "Astuce Orange Money : assurez-vous d'avoir une petite marge au-dessus du total pour le solde minimum requis par Orange."
+                                     : "Orange Money tip: keep a small extra buffer above the total for Orange Money's minimum wallet balance requirement."}
+                                 </p>
+                               )}
                              </div>
                            )}
                          </>
@@ -1103,9 +1210,23 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
                      </div>
 
                      {payError && (
-                       <p className="text-red-400 text-xs font-semibold leading-relaxed p-3 rounded-lg bg-red-500/5 border border-red-500/10">
-                         {payError}
-                       </p>
+                       <div className="space-y-2.5">
+                         <p className="text-red-400 text-xs font-semibold leading-relaxed p-3 rounded-lg bg-red-500/5 border border-red-500/10">
+                           {payError}
+                         </p>
+                         {totalPrice > 0 && payState === "error" && (
+                           <button
+                             type="button"
+                             onClick={() => handlePayment({ forceHostedRedirect: true })}
+                             disabled={payState === "processing"}
+                             className="w-full py-2.5 px-4 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-white/80 hover:text-white text-xs font-semibold transition-all"
+                           >
+                             {lang === "fr"
+                               ? "Toujours bloqué ? Payer sur la page sécurisée PayUnit →"
+                               : "Having trouble with the popup? Pay on PayUnit Secure Page →"}
+                           </button>
+                         )}
+                       </div>
                      )}
                    </div>
                  )}
@@ -1258,11 +1379,12 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
                   <>
                     <span className="text-[11px] text-white/40 font-semibold tracking-wide">Powered by JNE Events</span>
                     <button
-                      onClick={handlePayment}
-                      disabled={payState === "processing" || !phoneNumber || !attendeeName || !selectedGateway}
+                      type="button"
+                      onClick={() => handlePayment()}
+                      disabled={payState === "processing"}
                       className="flex items-center justify-center gap-2 px-8 py-3.5 rounded-2xl bg-gradient-to-r from-amber-400 to-amber-500 hover:from-amber-300 hover:to-amber-400 disabled:opacity-40 text-black font-extrabold text-sm tracking-wide transition-all shadow-lg shadow-amber-500/10"
                     >
-                      {payState === "processing" ? <Loader2 className="w-4 h-4 animate-spin" /> : t.payNow || "Pay Now"}
+                      {payState === "processing" ? <Loader2 className="w-4 h-4 animate-spin" /> : (totalPrice === 0 ? "Claim Free Ticket" : (t.payNow || "Pay Now"))}
                     </button>
                   </>
                 )}

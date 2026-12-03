@@ -45,6 +45,41 @@ export async function initializePayment(amount, transactionId, returnUrl, notify
 }
 
 /**
+ * Normalizes a Cameroon phone number to local 9-digit format (e.g. 694630503)
+ * without silently mangling 10+ digit typos.
+ *
+ * @param {string} raw
+ * @returns {string}
+ */
+export function normalizeCameroonPhone(raw = "") {
+  let digits = String(raw).replace(/\D/g, "");
+  if (digits.startsWith("00237") && digits.length === 14) {
+    digits = digits.slice(5);
+  } else if (digits.startsWith("237") && digits.length === 12) {
+    digits = digits.slice(3);
+  }
+  return digits;
+}
+
+/**
+ * Detects Cameroon mobile money operator from standard phone prefixes.
+ * Returns "CM_MTNMOMO", "CM_ORANGE", or "" if unclear.
+ *
+ * @param {string} raw
+ * @returns {string}
+ */
+export function detectCameroonGateway(raw = "") {
+  const digits = normalizeCameroonPhone(raw);
+  if (/^(67|650|651|652|653|654|680|681|682|683)/.test(digits)) {
+    return "CM_MTNMOMO";
+  }
+  if (/^(69|655|656|657|658|659|686|687|688|689)/.test(digits)) {
+    return "CM_ORANGE";
+  }
+  return "";
+}
+
+/**
  * Initiates a direct Mobile Money USSD push (no redirect).
  * 
  * @param {number|string} amount - The total amount to charge.
@@ -56,18 +91,12 @@ export async function initializePayment(amount, transactionId, returnUrl, notify
  */
 export async function makeDirectPayment(amount, transactionId, phoneNumber, returnUrl, explicitGateway = "", notifyUrl = "") {
   // Format phone number to local 9-digit format (e.g. 6xxxxxxxx)
-  let cleanNumber = phoneNumber.replace(/[^0-9]/g, "");
-  let formattedNumber = cleanNumber.length >= 9 ? cleanNumber.slice(-9) : cleanNumber;
+  const formattedNumber = normalizeCameroonPhone(phoneNumber);
   
   // Use explicitly selected gateway (from user choice), or fallback to auto-detect
   let gateway = explicitGateway;
   if (!gateway) {
-    gateway = "CM_ORANGE"; // default fallback
-    if (/^(237)?(67|650|651|652|653|654|68)/.test(formattedNumber)) {
-      gateway = "CM_MTNMOMO";
-    } else if (/^(237)?(69|655|656|657|658|659)/.test(formattedNumber)) {
-      gateway = "CM_ORANGE";
-    }
+    gateway = detectCameroonGateway(formattedNumber) || "CM_ORANGE";
   }
 
   const reqBody = {
@@ -189,8 +218,8 @@ export function formatPayunitError(rawMessage, { lang = "en", concise = false } 
   ) {
     if (concise) return "Insufficient Mobile Money balance";
     return lang === "fr"
-      ? "Solde Mobile Money insuffisant. Assurez-vous que votre compte couvre le montant total (frais de traitement inclus) et le solde minimum requis, puis réessayez."
-      : "Insufficient Mobile Money balance. Please make sure your wallet covers the full checkout total (including the processing fee and operator minimum balance) and try again.";
+      ? "Solde Mobile Money insuffisant. Orange Money / MTN exige un solde légèrement supérieur au total affiché (frais opérateur et solde minimum requis). Ajoutez une petite marge (~500–1 000 XAF) et réessayez."
+      : "Insufficient Mobile Money balance. Orange Money / MTN requires a slightly higher balance than the displayed total to cover operator fees and minimum wallet balance. Please top up a small extra buffer (~500–1,000 XAF) and try again.";
   }
 
   // 3. Wallet limit reached / transaction not allowed
@@ -247,8 +276,11 @@ export function formatPayunitError(rawMessage, { lang = "en", concise = false } 
       : "Payment confirmation timed out. If you already approved the prompt on your phone, check 'My Tickets' with your phone number before trying again.";
   }
 
-  // 7. Invalid phone number / wrong operator
+  // 7. Invalid phone number / unregistered Mobile Money wallet / wrong operator
   if (
+    lower.includes("beneficiaire introuvable") ||
+    lower.includes("bénéficiaire introuvable") ||
+    lower.includes("beneficiary not found") ||
     lower.includes("invalid phone") ||
     lower.includes("invalid number") ||
     lower.includes("subscriber") ||
@@ -257,10 +289,10 @@ export function formatPayunitError(rawMessage, { lang = "en", concise = false } 
     lower.includes("does not exist") ||
     lower.includes("not registered")
   ) {
-    if (concise) return "Invalid number or wrong operator";
+    if (concise) return "Invalid number or no active MoMo wallet";
     return lang === "fr"
-      ? "Ce numéro ne correspond pas à un compte Mobile Money valide pour l'opérateur choisi. Vérifiez le numéro et l'opérateur (MTN / Orange) puis réessayez."
-      : "This phone number doesn't match a valid Mobile Money account for the selected provider. Please check the number and operator (MTN / Orange) and try again.";
+      ? "Ce numéro ne correspond pas à un compte Mobile Money actif pour l'opérateur choisi. Vérifiez le numéro (9 chiffres) et l'opérateur (MTN / Orange) puis réessayez."
+      : "This phone number doesn't match an active Mobile Money wallet for the selected operator. Please double-check the 9-digit number and operator (MTN / Orange) and try again.";
   }
 
   // 8. Generic PayUnit makepayment rejection
