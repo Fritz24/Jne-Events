@@ -9,7 +9,6 @@ import TicketTiers from "@/components/events/TicketTiers";
 import SEO from "@/components/common/SEO";
 import { remainingSlots } from "@/utils/ticketCount";
 import { logAnalyticsEvent } from "@/utils/analytics";
-import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { getCachedEvents } from "@/utils/eventsCache";
 
@@ -44,15 +43,16 @@ export default function EventDetails() {
     },
   });
 
-  // Fetch bookings to calculate capacity
-  const { data: bookings = [] } = useQuery({
+  // Fetch active slot-holding bookings to calculate capacity
+  const { data: bookings = [], isLoading: bookingsLoading } = useQuery({
     queryKey: ["bookings", eventId],
     queryFn: async () => {
       const { data, error } = await supabase
         .from('jne_bookings')
-        .select('*')
+        .select('id, event_id, tier_label, status')
         .eq('event_id', eventId)
-        .order('created_date', { ascending: false });
+        .not('status', 'in', '("cancelled","failed")')
+        .limit(2000);
       if (error) throw error;
       return data || [];
     },
@@ -133,15 +133,18 @@ export default function EventDetails() {
   const TypeIcon = isMovie ? Film : Music;
 
   const statusConfig = {
-    upcoming: { label: t.upcoming_status, color: "bg-emerald-500/15 text-emerald-300" },
-    ongoing: { label: t.ongoing, color: "bg-amber-500/15 text-amber-300" },
-    sold_out: { label: t.soldOut, color: "bg-red-500/15 text-red-300" },
-    cancelled: { label: t.cancelled, color: "bg-gray-500/15 text-gray-300" },
-    completed: { label: t.completed, color: "bg-gray-500/15 text-gray-400" },
+    upcoming: { label: t.upcoming_status, color: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30" },
+    ongoing: { label: t.ongoing, color: "bg-amber-500/15 text-amber-300 border-amber-500/30" },
+    sold_out: { label: t.soldOut || "Sold Out", color: "bg-red-500/15 text-red-300 border-red-500/30" },
+    cancelled: { label: t.cancelled || "Cancelled", color: "bg-gray-500/15 text-gray-300 border-gray-500/30" },
+    completed: { label: t.completed || "Completed", color: "bg-gray-500/15 text-gray-400 border-gray-500/30" },
   };
 
-  const status = statusConfig[event.status] || statusConfig.upcoming;
-  const isAvailable = event.status !== "sold_out" && event.status !== "cancelled" && event.status !== "completed";
+  const isCapacitySoldOut = !bookingsLoading && remaining === 0;
+  const isEventSoldOut = event.status === "sold_out" || isCapacitySoldOut;
+  const effectiveStatusKey = isEventSoldOut ? "sold_out" : (event.status || "upcoming");
+  const status = statusConfig[effectiveStatusKey] || statusConfig.upcoming;
+  const isAvailable = !isEventSoldOut && event.status !== "cancelled" && event.status !== "completed";
 
   return (
     <>
@@ -193,6 +196,11 @@ export default function EventDetails() {
               </div>
             )}
             <div className="absolute inset-0 bg-gradient-to-t from-black/50 via-transparent to-transparent" />
+            {isEventSoldOut && (
+              <div className="absolute top-4 right-4 px-3.5 py-1.5 rounded-xl bg-red-600 text-white text-xs font-extrabold uppercase tracking-wider shadow-lg border border-red-400/30">
+                {t.soldOut || "Sold Out"}
+              </div>
+            )}
           </div>
 
           {/* 2. Split Screen Grid */}
@@ -239,7 +247,7 @@ export default function EventDetails() {
                   <div>
                     <p className="text-xs font-semibold text-white/30 mb-0.5">{t.dateTime || "Date & Time"}</p>
                     <p className="text-[15px] font-semibold text-white">
-                      {event.date ? formatLocalizedDate(event.date, "EEEE, MMMM d, yyyy Â· HH:mm", lang) : "TBA"}
+                      {event.date ? formatLocalizedDate(event.date, "EEEE, MMMM d, yyyy · HH:mm", lang) : "TBA"}
                     </p>
                   </div>
                 </div>
@@ -249,7 +257,7 @@ export default function EventDetails() {
                   <div>
                     <p className="text-xs font-semibold text-white/30 mb-0.5">{t.locationVenue || "Location & Venue"}</p>
                     <p className="text-[15px] font-semibold text-white">
-                      {event.venue ? `${getField(event, "venue")}${event.city ? ` Â· ${translate(event.city)}` : ""}` : "TBA"}
+                      {event.venue ? `${getField(event, "venue")}${event.city ? ` · ${translate(event.city)}` : ""}` : "TBA"}
                     </p>
                   </div>
                 </div>
@@ -259,9 +267,11 @@ export default function EventDetails() {
                   <div>
                     <p className="text-xs font-semibold text-white/30 mb-0.5">{t.availability || "Availability"}</p>
                     <p className={`text-[15px] font-bold ${
-                      remaining === 0 ? "text-red-400" : "text-emerald-400"
+                      isEventSoldOut ? "text-red-400" : "text-emerald-400"
                     }`}>
-                      {remaining === 0 ? t.soldOutLabel : `${remaining} ${t.slotsLeft || "slots left"}`}
+                      {isEventSoldOut
+                        ? (t.soldOutLabel || t.soldOut || "Sold Out")
+                        : `${remaining} ${t.slotsLeft || "slots left"}`}
                     </p>
                   </div>
                 </div>
@@ -334,13 +344,14 @@ export default function EventDetails() {
                   </div>
  
                  <div>
-                   {isAvailable ? (
-                     <TicketTiers event={event} compact={true} />
-                   ) : (
-                     <div className="rounded-2xl border border-white/[0.05] bg-red-500/10 p-4 text-center">
-                       <p className={`font-semibold text-sm ${status.color}`}>{status.label}</p>
-                     </div>
-                   )}
+                   <TicketTiers
+                     event={event}
+                     compact={true}
+                     isUnavailable={!isAvailable}
+                     unavailableReason={effectiveStatusKey}
+                     unavailableLabel={status.label}
+                     remainingCount={bookingsLoading ? null : remaining}
+                   />
                  </div>
                </div>
              </div>

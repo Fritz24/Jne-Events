@@ -317,3 +317,48 @@ export function formatPayunitError(rawMessage, { lang = "en", concise = false } 
 
   return cleaned;
 }
+
+/**
+ * Returns a structured customer-friendly checklist when MTN MoMo returns its
+ * combined catch-all rejection ("Low balance, payee limit reached or not allowed"),
+ * so the buyer can immediately check which of the 3 causes applies.
+ *
+ * @param {string} rawMessage
+ * @param {{ phone?: string, amount?: number, currency?: string, lang?: string }} [ctx]
+ * @returns {{ title: string, items: string[] } | null}
+ */
+export function getPayunitErrorChecklist(rawMessage, { phone = "", amount = 0, currency = "XAF", lang = "en" } = {}) {
+  const lower = sanitizeRawPayunitMessage(rawMessage).toLowerCase();
+  if (!lower) return null;
+
+  const isMtnCombined =
+    lower.includes("low balance") && (lower.includes("limit") || lower.includes("not allowed"));
+
+  if (!isMtnCombined) return null;
+
+  const cleanPhone = normalizeCameroonPhone(phone);
+  const formattedPhone = cleanPhone.length === 9
+    ? `+237 ${cleanPhone.slice(0, 3)} ${cleanPhone.slice(3, 6)} ${cleanPhone.slice(6)}`
+    : phone || "your MTN number";
+  const formattedAmount = amount > 0 ? `${Number(amount).toLocaleString()} ${currency}` : "the total shown";
+
+  if (lang === "fr") {
+    return {
+      title: "MTN MoMo n'a pas pu valider ce paiement",
+      items: [
+        `Vérifiez le numéro saisi : ${formattedPhone} doit être un compte MTN MoMo actif.`,
+        `Composez *126# pour vérifier que votre solde couvre ${formattedAmount}.`,
+        "Vérifiez que votre plafond journalier MTN MoMo n'est pas atteint.",
+      ],
+    };
+  }
+
+  return {
+    title: "MTN MoMo couldn't process this payment",
+    items: [
+      `Verify the number entered: ${formattedPhone} must be an active MTN MoMo account.`,
+      `Dial *126# to confirm your balance covers ${formattedAmount}.`,
+      "Check that your MTN MoMo daily transaction limit hasn't been reached.",
+    ],
+  };
+}

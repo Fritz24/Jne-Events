@@ -1,18 +1,28 @@
 import { useState, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
-import { Headphones, Armchair, Cookie, Coffee, Plus, Minus, Loader2, Utensils, GlassWater, Check, ArrowRight, X, ShoppingCart, ArrowLeft } from "lucide-react";
+import { Headphones, Armchair, Cookie, Coffee, Plus, Minus, Loader2, Utensils, GlassWater, Check, ArrowRight, X, ShoppingCart, ArrowLeft, Lock } from "lucide-react";
 import { formatLocalizedDate, getLocalizedEventField } from "@/lib/localize";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/lib/supabase";
 import { logAnalyticsEvent } from "../../utils/analytics";
-import { initializePayment, makeDirectPayment, checkTransactionStatus, formatPayunitError, sanitizeRawPayunitMessage, normalizeCameroonPhone, detectCameroonGateway } from "@/lib/payunit";
+import { initializePayment, makeDirectPayment, checkTransactionStatus, formatPayunitError, getPayunitErrorChecklist, sanitizeRawPayunitMessage, normalizeCameroonPhone, detectCameroonGateway } from "@/lib/payunit";
 import { useLocalized } from "@/lib/LanguageContext";
 import GuestTicket from "./GuestTicket";
 import VerticalTicket from "./VerticalTicket";
 import { useAuth } from "@/lib/AuthContext";
 import { saveLocalTicket } from "@/lib/tickets";
+import { remainingSlots, tierSlotCount } from "@/utils/ticketCount";
 
-export default function TicketTiers({ event, compact = false, showMobileMoney = false }) {
+export default function TicketTiers({
+  event,
+  compact = false,
+  showMobileMoney = false,
+  isUnavailable = false,
+  unavailableReason = "",
+  unavailableLabel = "",
+  remainingCount = null,
+}) {
+  const queryClient = useQueryClient();
   const { t, lang, translate } = useLocalized();
   const { user } = useAuth();
   const isAdmin = user?.role === "admin" || showMobileMoney;
@@ -90,6 +100,7 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
   const [attendeeName, setAttendeeName] = useState("");
   const [payState, setPayState] = useState("idle"); // idle, processing, polling, awaiting_confirmation, success, error
   const [payError, setPayError] = useState("");
+  const [payErrorRaw, setPayErrorRaw] = useState("");
   const [invalidField, setInvalidField] = useState(""); // "" | "name" | "gateway" | "phone"
   const [statusNotice, setStatusNotice] = useState("");
   const [isCheckingStatus, setIsCheckingStatus] = useState(false);
@@ -243,9 +254,54 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
     }
   }, [event?.id]);
 
-  if (!tiers.length) return null;
+  const eventBlocked =
+    isUnavailable ||
+    event?.status === "sold_out" ||
+    event?.status === "cancelled" ||
+    event?.status === "completed" ||
+    remainingCount === 0;
+
+  const effectiveUnavailableReason =
+    unavailableReason ||
+    (remainingCount === 0 || event?.status === "sold_out" ? "sold_out" : event?.status || "sold_out");
+
+  const effectiveUnavailableLabel =
+    unavailableLabel ||
+    (effectiveUnavailableReason === "cancelled"
+      ? (t.cancelled || "Cancelled")
+      : effectiveUnavailableReason === "completed"
+        ? (t.completed || "Completed")
+        : (t.soldOut || "Sold Out"));
+
+  const unavailableSubtext =
+    effectiveUnavailableReason === "cancelled"
+      ? (lang === "fr"
+          ? "Cet événement a été annulé et les réservations sont fermées."
+          : "This event has been cancelled and bookings are closed.")
+      : effectiveUnavailableReason === "completed"
+        ? (lang === "fr"
+            ? "Cet événement est terminé."
+            : "This event has already taken place.")
+        : (lang === "fr"
+            ? "Toutes les places pour cet événement ont été réservées. Restez connecté pour les prochaines dates."
+            : "All tickets for this event have been claimed. Stay tuned for our next dates.");
+
+  if (!tiers.length && !eventBlocked) return null;
+
+  const selectedSlots = tiers.reduce(
+    (sum, tier, i) => sum + (quantities[i] || 0) * tierSlotCount(tier.label),
+    0
+  );
+
+  const canAddTier = (index) => {
+    if (eventBlocked) return false;
+    if (remainingCount === null || remainingCount === undefined) return true;
+    const perTicketSlots = tierSlotCount(tiers[index]?.label || "");
+    return selectedSlots + perTicketSlots <= remainingCount;
+  };
 
   const setQty = (index, delta) => {
+    if (delta > 0 && !canAddTier(index)) return;
     setQuantities(prev => ({
       ...prev,
       [index]: Math.max(0, (prev[index] || 0) + delta),
@@ -317,11 +373,67 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
     
     setInvalidField("");
     setPayError("");
+    setPayErrorRaw("");
     setPayState("processing");
 
     let createdBookingId = null;
     let createdTicketId = null;
     try {
+      // Live capacity & status re-check before creating any booking or initializing payment
+      const requestedSlots = tiers.reduce(
+        (sum, tier, i) => sum + (quantities[i] || 0) * tierSlotCount(tier.label),
+        0
+      );
+
+      const [{ data: freshEvent }, { data: freshBookings }] = await Promise.all([
+        supabase
+          .from('jne_events')
+          .select('status, capacity')
+          .eq('id', event.id)
+          .maybeSingle(),
+        supabase
+          .from('jne_bookings')
+          .select('id, tier_label, status')
+          .eq('event_id', event.id)
+          .not('status', 'in', '("cancelled","failed")')
+          .limit(2000),
+      ]);
+
+      const liveStatus = freshEvent?.status || event.status;
+      const liveCapacity = freshEvent?.capacity || event.capacity || 50;
+      const liveRemaining = remainingSlots(freshBookings || [], liveCapacity);
+
+      if (
+        liveStatus === "sold_out" ||
+        liveStatus === "cancelled" ||
+        liveStatus === "completed" ||
+        liveRemaining <= 0
+      ) {
+        queryClient.invalidateQueries({ queryKey: ["bookings", event.id] });
+        queryClient.invalidateQueries({ queryKey: ["event_slot_bookings"] });
+        setPayState("error");
+        setPayError(
+          liveStatus === "cancelled"
+            ? (lang === "fr" ? "Cet événement a été annulé." : "This event has been cancelled.")
+            : liveStatus === "completed"
+              ? (lang === "fr" ? "Cet événement est terminé." : "This event has already ended.")
+              : (lang === "fr" ? "Désolé, cet événement est maintenant complet." : "Sorry, this event is now sold out.")
+        );
+        return;
+      }
+
+      if (requestedSlots > liveRemaining) {
+        queryClient.invalidateQueries({ queryKey: ["bookings", event.id] });
+        queryClient.invalidateQueries({ queryKey: ["event_slot_bookings"] });
+        setPayState("error");
+        setPayError(
+          lang === "fr"
+            ? `Il ne reste que ${liveRemaining} place(s) disponible(s) pour cet événement. Veuillez réduire votre quantité.`
+            : `Only ${liveRemaining} slot${liveRemaining === 1 ? "" : "s"} left for this event. Please reduce your ticket quantity.`
+        );
+        return;
+      }
+
       // Build a multi-tier display string (e.g. "2x Standard, 1x VIP")
       const tierLabel = tiers
         .map((tier, i) => quantities[i] > 0 ? `${quantities[i]}x ${tier.label}` : null)
@@ -381,6 +493,8 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
         setFinalBooking(booking);
         setPayState("confirmed");
         setCheckoutStep("success");
+        queryClient.invalidateQueries({ queryKey: ["bookings", event.id] });
+        queryClient.invalidateQueries({ queryKey: ["event_slot_bookings"] });
         return;
       }
 
@@ -544,6 +658,7 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
       }
       try { localStorage.removeItem("jne_pending_transaction"); } catch (e) {}
 
+      setPayErrorRaw(resolvedReason);
       setPayError(formatPayunitError(resolvedReason || t.paymentError || "Payment initialization failed.", { lang }));
       setPayState("error");
     }
@@ -571,6 +686,8 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
     setPayError("");
     setPayState("success");
     setCheckoutStep("success");
+    queryClient.invalidateQueries({ queryKey: ["bookings", event.id] });
+    queryClient.invalidateQueries({ queryKey: ["event_slot_bookings"] });
     logAnalyticsEvent("ticket_purchased", event.id, event.title);
   };
 
@@ -611,6 +728,7 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
             await supabase.from('jne_bookings').update({ status: nextStatus }).eq('id', bookingId);
           }
           setStatusNotice("");
+          setPayErrorRaw(rawReason);
           setPayError(formatPayunitError(rawReason || t.transactionFailed, { lang }));
           setPayState("error");
           setCheckoutStep("billing");
@@ -680,6 +798,7 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
         if (dbErr) {
           await supabase.from('jne_bookings').update({ status: nextStatus }).eq('id', finalBooking.id);
         }
+        setPayErrorRaw(rawReason);
         setPayError(formatPayunitError(rawReason || t.transactionFailed, { lang }));
         setPayState("error");
         setCheckoutStep("billing");
@@ -798,17 +917,38 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
     logAnalyticsEvent('whatsapp_click', event?.id, event?.title);
   };
 
+  const openBookingModal = () => {
+    if (eventBlocked) return;
+    setIsModalOpen(true);
+    setCheckoutStep("select");
+  };
+
   return (
     <>
-      {/* TRIGGER UI: Apple-style interactive block on the details page flow */}
-      {!compact ? (
+      {/* TRIGGER UI: Non-bookable state when Sold Out / Cancelled / Completed */}
+      {eventBlocked ? (
+        <div className="rounded-2xl border border-red-500/25 bg-red-500/[0.07] p-5 text-center space-y-3">
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-red-500/15 border border-red-500/30 text-red-300 text-xs font-extrabold uppercase tracking-wider">
+            <Lock className="w-3.5 h-3.5" />
+            {effectiveUnavailableLabel}
+          </div>
+          <p className="text-xs text-white/60 leading-relaxed">
+            {unavailableSubtext}
+          </p>
+          <button
+            type="button"
+            disabled
+            className="w-full py-3.5 rounded-xl bg-white/[0.05] border border-white/10 text-white/35 font-bold text-sm cursor-not-allowed flex items-center justify-center gap-2"
+          >
+            <Lock className="w-4 h-4" />
+            {effectiveUnavailableLabel}
+          </button>
+        </div>
+      ) : !compact ? (
         <div className="rounded-3xl border border-white/[0.06] bg-white/[0.02] backdrop-blur-2xl p-6 sm:p-8 shadow-[0_30px_70px_rgba(0,0,0,0.5)] space-y-6 text-center">
           <p className="text-sm text-white/40">Choose packages and reserve your slots securely</p>
           <button
-            onClick={() => {
-              setIsModalOpen(true);
-              setCheckoutStep("select");
-            }}
+            onClick={openBookingModal}
             className="w-full flex items-center justify-center gap-2 px-6 py-4 rounded-2xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white font-bold text-base transition-all shadow-lg shadow-violet-600/20"
           >
             {t.getTickets || "Get Tickets"}
@@ -817,10 +957,7 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
         </div>
       ) : (
         <button
-          onClick={() => {
-            setIsModalOpen(true);
-            setCheckoutStep("select");
-          }}
+          onClick={openBookingModal}
           className="hidden md:flex w-full items-center justify-center gap-2 px-6 py-4 rounded-2xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white font-bold text-base transition-all shadow-lg shadow-violet-600/20"
         >
           {t.getTickets || "Get Tickets"}
@@ -831,20 +968,34 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
       {/* MOBILE STICKY VIEWPORT FOOTER BAR */}
       <div className="fixed bottom-0 inset-x-0 z-40 md:hidden bg-[#06060a]/90 backdrop-blur-xl border-t border-white/[0.06] p-4 flex items-center justify-between animate-in slide-in-from-bottom duration-300">
         <div>
-          <p className="text-[11px] text-white/40 font-semibold tracking-wide">Tickets from</p>
-          <p className="text-lg font-bold text-white">
-            {(tiers.length ? Math.min(...tiers.map(t => t.price || 0)) : 0).toLocaleString()} {currency}
+          <p className="text-[11px] text-white/40 font-semibold tracking-wide">
+            {eventBlocked ? (t.availability || "Availability") : (t.ticketsFrom || "Tickets from")}
           </p>
+          {eventBlocked ? (
+            <p className="text-base font-extrabold text-red-400">{effectiveUnavailableLabel}</p>
+          ) : (
+            <p className="text-lg font-bold text-white">
+              {(tiers.length ? Math.min(...tiers.map(t => t.price || 0)) : 0).toLocaleString()} {currency}
+            </p>
+          )}
         </div>
-        <button
-          onClick={() => {
-            setIsModalOpen(true);
-            setCheckoutStep("select");
-          }}
-          className="px-6 py-3 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-bold text-sm transition-all"
-        >
-          {t.getTickets || "Get Tickets"}
-        </button>
+        {eventBlocked ? (
+          <button
+            type="button"
+            disabled
+            className="px-5 py-3 rounded-xl bg-red-500/15 border border-red-500/30 text-red-300/80 font-bold text-sm cursor-not-allowed flex items-center gap-1.5"
+          >
+            <Lock className="w-3.5 h-3.5" />
+            {effectiveUnavailableLabel}
+          </button>
+        ) : (
+          <button
+            onClick={openBookingModal}
+            className="px-6 py-3 rounded-xl bg-violet-600 hover:bg-violet-500 text-white font-bold text-sm transition-all"
+          >
+            {t.getTickets || "Get Tickets"}
+          </button>
+        )}
       </div>
 
       {/* EVENTBRITE-STYLE TWO-COLUMN CHECKOUT MODAL OVERLAY */}
@@ -892,8 +1043,23 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
                 {/* STEP 1: Select tickets */}
                 {checkoutStep === "select" && (
                   <div className="space-y-4">
+                    {remainingCount !== null && remainingCount > 0 && remainingCount <= 10 && (
+                      <div className="px-3.5 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-300 text-xs font-semibold flex items-center justify-between">
+                        <span>
+                          {lang === "fr"
+                            ? `Plus que ${remainingCount} place${remainingCount > 1 ? "s" : ""} disponible${remainingCount > 1 ? "s" : ""}`
+                            : `Only ${remainingCount} slot${remainingCount > 1 ? "s" : ""} remaining for this event`}
+                        </span>
+                        {selectedSlots > 0 && (
+                          <span className="font-mono text-amber-200/80">
+                            {selectedSlots}/{remainingCount}
+                          </span>
+                        )}
+                      </div>
+                    )}
                     {tiers.map((tier, i) => {
                       const qty = quantities[i] || 0;
+                      const plusDisabled = !canAddTier(i);
                       return (
                         <div
                           key={i}
@@ -971,7 +1137,8 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
                               <span className="text-white font-bold text-base w-6 text-center">{qty}</span>
                               <button
                                 onClick={() => setQty(i, 1)}
-                                className="w-8 h-8 rounded-full bg-white/5 hover:bg-white/10 flex items-center justify-center border border-white/10 text-white transition-all"
+                                disabled={plusDisabled}
+                                className="w-8 h-8 rounded-full bg-white/5 hover:bg-white/10 disabled:opacity-20 disabled:cursor-not-allowed flex items-center justify-center border border-white/10 text-white transition-all"
                               >
                                 <Plus className="w-3.5 h-3.5" />
                               </button>
@@ -1203,25 +1370,46 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
                        )}
                      </div>
 
-                     {payError && (
-                       <div className="space-y-2.5">
-                         <p className="text-red-400 text-xs font-semibold leading-relaxed p-3 rounded-lg bg-red-500/5 border border-red-500/10">
-                           {payError}
-                         </p>
-                         {totalPrice > 0 && payState === "error" && (
-                           <button
-                             type="button"
-                             onClick={() => handlePayment({ forceHostedRedirect: true })}
-                             disabled={payState === "processing"}
-                             className="w-full py-2.5 px-4 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-white/80 hover:text-white text-xs font-semibold transition-all"
-                           >
-                             {lang === "fr"
-                               ? "Toujours bloqué ? Payer sur la page sécurisée PayUnit →"
-                               : "Having trouble with the popup? Pay on PayUnit Secure Page →"}
-                           </button>
-                         )}
-                       </div>
-                     )}
+                     {payError && (() => {
+                       const checklist = payState === "error"
+                         ? getPayunitErrorChecklist(payErrorRaw, { phone: phoneNumber, amount: totalPrice, currency, lang })
+                         : null;
+                       return (
+                         <div className="space-y-2.5">
+                           {checklist ? (
+                             <div className="p-3.5 rounded-xl bg-red-500/8 border border-red-500/20 space-y-2.5">
+                               <p className="text-red-300 text-xs font-bold">{checklist.title}</p>
+                               <ol className="space-y-1.5 text-[11.5px] text-white/80 leading-relaxed">
+                                 {checklist.items.map((item, idx) => (
+                                   <li key={idx} className="flex items-start gap-2">
+                                     <span className="w-4 h-4 rounded-full bg-red-500/20 border border-red-500/30 text-red-300 text-[10px] font-bold flex items-center justify-center shrink-0 mt-0.5">
+                                       {idx + 1}
+                                     </span>
+                                     <span>{item}</span>
+                                   </li>
+                                 ))}
+                               </ol>
+                             </div>
+                           ) : (
+                             <p className="text-red-400 text-xs font-semibold leading-relaxed p-3 rounded-lg bg-red-500/5 border border-red-500/10">
+                               {payError}
+                             </p>
+                           )}
+                           {totalPrice > 0 && payState === "error" && (
+                             <button
+                               type="button"
+                               onClick={() => handlePayment({ forceHostedRedirect: true })}
+                               disabled={payState === "processing"}
+                               className="w-full py-2.5 px-4 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-white/80 hover:text-white text-xs font-semibold transition-all"
+                             >
+                               {lang === "fr"
+                                 ? "Toujours bloqué ? Payer sur la page sécurisée PayUnit →"
+                                 : "Having trouble with the popup? Pay on PayUnit Secure Page →"}
+                             </button>
+                           )}
+                         </div>
+                       );
+                     })()}
                    </div>
                  )}
 
@@ -1502,9 +1690,9 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
                 </div>
               ) : (
                 // Live preview forming/completed ticket view
-                <div className="space-y-6 flex flex-col justify-start h-full pt-6 pb-12 overflow-y-auto animate-in fade-in duration-300">
-                  <div className="text-center space-y-1">
-                    <h3 className="text-xs font-bold text-white/40 tracking-wide">
+                <div className="space-y-3 flex flex-col justify-start h-full pt-3 pb-6 overflow-y-auto animate-in fade-in duration-300">
+                  <div className="text-center">
+                    <h3 className="text-[11px] font-bold uppercase tracking-wider text-white/40">
                       {checkoutStep === "success" ? "Your Ticket" : "Ticket Preview"}
                     </h3>
                   </div>
@@ -1513,7 +1701,14 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
                     booking={checkoutStep === "success" ? finalBooking : null}
                     event={event}
                     attendeeName={attendeeName}
-                    tierLabel={tiers.find((_, i) => quantities[i] > 0)?.label}
+                    tierLabel={
+                      tiers
+                        .map((tier, i) => quantities[i] > 0 ? `${quantities[i]}x ${tier.label}` : null)
+                        .filter(Boolean)
+                        .join(", ") || tiers.find((_, i) => quantities[i] > 0)?.label
+                    }
+                    price={totalPrice}
+                    isPreview={checkoutStep !== "success"}
                     ticketId={checkoutStep === "success" ? finalBooking?.ticket_id : undefined}
                     showActions={checkoutStep === "success"}
                     showDone={false}

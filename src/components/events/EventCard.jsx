@@ -126,11 +126,15 @@ export default function EventCard({ event, index = 0 }) {
     }
   });
 
-  // Fetch bookings from cache to calculate capacity
+  // Fetch active slot-holding bookings to calculate capacity accurately
   const { data: bookings = [] } = useQuery({
-    queryKey: ["bookings"],
+    queryKey: ["event_slot_bookings"],
     queryFn: async () => {
-      const { data, error } = await supabase.from('jne_bookings').select('*').order('created_date', { ascending: false }).limit(200);
+      const { data, error } = await supabase
+        .from('jne_bookings')
+        .select('id, event_id, tier_label, status')
+        .not('status', 'in', '("cancelled","failed")')
+        .limit(2000);
       if (error) throw error;
       return data || [];
     },
@@ -139,6 +143,7 @@ export default function EventCard({ event, index = 0 }) {
   const eventBookings = bookings.filter(b => b.event_id === event.id);
   const eventCapacity = event.capacity || 50;
   const remaining = remainingSlots(eventBookings, eventCapacity);
+  const isEventSoldOut = event.status === "sold_out" || remaining === 0;
   
   const category = categories.find(c => c.id === event.type);
 
@@ -166,8 +171,8 @@ export default function EventCard({ event, index = 0 }) {
     : (isMovie ? typeConfig.movie_night.color : typeConfig.music.color);
   const TypeIcon = isMovie ? Film : Music;
 
-  const status = statusConfig[event.status] || statusConfig.upcoming;
-  const isAvailable = event.status !== "sold_out" && event.status !== "cancelled" && event.status !== "completed" && event.status !== "ongoing";
+  const status = isEventSoldOut ? statusConfig.sold_out : (statusConfig[event.status] || statusConfig.upcoming);
+  const isAvailable = !isEventSoldOut && event.status !== "cancelled" && event.status !== "completed" && event.status !== "ongoing";
 
   const getDaysLeft = () => {
     if (!event.date) return null;
@@ -216,9 +221,9 @@ export default function EventCard({ event, index = 0 }) {
           )}
 
           {/* Availability Status Badge (Top Right) */}
-          {remaining === 0 ? (
-            <div className="absolute top-4 right-4 px-2.5 py-1.5 rounded-xl bg-red-500 text-white text-[9px] font-extrabold tracking-wider shadow-md border border-red-600/10">
-              Event full
+          {isEventSoldOut ? (
+            <div className="absolute top-4 right-4 px-2.5 py-1.5 rounded-xl bg-red-600 text-white text-[10px] font-extrabold uppercase tracking-wider shadow-md border border-red-400/30">
+              {t.soldOut || "Sold Out"}
             </div>
           ) : remaining <= 10 ? (
             <div className="absolute top-4 right-4 px-2.5 py-1.5 rounded-xl bg-orange-500 text-white text-[9px] font-extrabold tracking-wider flex items-center gap-1 shadow-md border border-orange-600/10 animate-pulse">
@@ -263,9 +268,9 @@ export default function EventCard({ event, index = 0 }) {
 
               {/* Dynamic Slots Left indicator */}
               <p className={`text-xs font-semibold mt-2 ${
-                remaining === 0 ? "text-red-400" : remaining <= 10 ? "text-amber-400" : "text-emerald-400"
+                isEventSoldOut ? "text-red-400" : remaining <= 10 ? "text-amber-400" : "text-emerald-400"
               }`}>
-                {remaining === 0 ? "Event full" : `${remaining} slots left`}
+                {isEventSoldOut ? (t.soldOut || "Sold Out") : `${remaining} ${t.slotsLeft || "slots left"}`}
               </p>
             </div>
 

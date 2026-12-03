@@ -1,17 +1,129 @@
-import { useRef, useState, useEffect } from "react";
+import { useRef, useState, useEffect, useMemo } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import html2canvas from "html2canvas";
-import { Download, Image as ImageIcon, FileText, Check, Loader2 } from "lucide-react";
+import { Image as ImageIcon, FileText, Loader2, Lock } from "lucide-react";
 import { useLocalized } from "@/lib/LanguageContext";
 import { formatLocalizedDate } from "@/lib/localize";
+import { tierSlotCount } from "@/utils/ticketCount";
+import { loadCroppedPosterDataUrl } from "@/utils/ticketImageHelper";
 
-export default function VerticalTicket({ booking, event, attendeeName, tierLabel, ticketId, showActions = false, showDone = true, onDone }) {
+// Crisp Code-128 style linear barcode printed in black ink on the ticket stub
+function TicketBarcode({ value = "JNE-PASS", width = 184, height = 30 }) {
+  const bars = useMemo(() => {
+    const str = String(value || "JNE-PASS");
+    let seed = 0;
+    for (let i = 0; i < str.length; i++) {
+      seed = (seed * 31 + str.charCodeAt(i) * (i + 3)) >>> 0;
+    }
+    const count = 54;
+    const list = [];
+    for (let i = 0; i < count; i++) {
+      const h = ((seed + i * 2654435761) >>> 0) % 100;
+      const filled = i < 2 || i >= count - 2 ? i % 2 === 0 : h < 54;
+      const thick = h % 5 === 0 ? 1.4 : 0.78;
+      list.push({ filled, thick });
+    }
+    return list;
+  }, [value]);
+
+  const step = width / bars.length;
+
+  return (
+    <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} xmlns="http://www.w3.org/2000/svg" style={{ display: "block" }}>
+      {bars.map((bar, idx) =>
+        bar.filled ? (
+          <rect
+            key={idx}
+            x={idx * step}
+            y={0}
+            width={Math.max(1, step * bar.thick * 0.72)}
+            height={height}
+            fill="#111118"
+          />
+        ) : null
+      )}
+    </svg>
+  );
+}
+
+// True SVG die-cut concave semicircular side notches + perforated tear line
+function HorizontalNotchBridge({ width = 356, topColor = "#ffffff", bottomColor = "#f7f7fa" }) {
+  const h = 28;
+  const r = 13;
+  const mid = h / 2;
+
+  return (
+    <svg
+      width={width}
+      height={h}
+      viewBox={`0 0 ${width} ${h}`}
+      xmlns="http://www.w3.org/2000/svg"
+      style={{ display: "block", width: `${width}px`, height: `${h}px`, marginTop: "-1px", marginBottom: "-1px" }}
+    >
+      {/* Top half with concave left & right semicircular cutouts */}
+      <path
+        d={`M 0 0 L ${width} 0 L ${width} ${mid - r} A ${r} ${r} 0 0 0 ${width - r} ${mid} L ${r} ${mid} A ${r} ${r} 0 0 0 0 ${mid - r} Z`}
+        fill={topColor}
+      />
+      {/* Bottom half with concave left & right semicircular cutouts */}
+      <path
+        d={`M ${r} ${mid} L ${width - r} ${mid} A ${r} ${r} 0 0 0 ${width} ${mid + r} L ${width} ${h} L 0 ${h} L 0 ${mid + r} A ${r} ${r} 0 0 0 ${r} ${mid} Z`}
+        fill={bottomColor}
+      />
+      {/* Fine tear-off perforation line */}
+      <line
+        x1={r + 8}
+        y1={mid}
+        x2={width - r - 8}
+        y2={mid}
+        stroke="#d4d4dc"
+        strokeWidth="1.5"
+        strokeDasharray="5 4"
+      />
+    </svg>
+  );
+}
+
+export default function VerticalTicket({
+  booking,
+  event,
+  attendeeName,
+  tierLabel,
+  ticketId,
+  price,
+  isPreview = false,
+  showActions = false,
+  showDone = true,
+  onDone,
+}) {
   const ticketRef = useRef(null);
   const wrapperRef = useRef(null);
   const actionsRef = useRef(null);
   const [downloading, setDownloading] = useState(false);
   const [downloadType, setDownloadType] = useState(null); // "image" | "pdf"
+  const [croppedPoster, setCroppedPoster] = useState(null);
   const { t, lang, getField, translate } = useLocalized();
+
+  const TICKET_WIDTH = 356;
+  const POSTER_HEIGHT = 142;
+
+  const effectiveEvent = event || booking?.event || null;
+  const posterUrl = effectiveEvent?.image_url || "";
+
+  // Pre-crop hero poster to exact 356x142 cover ratio so html2canvas never distorts it
+  useEffect(() => {
+    let cancelled = false;
+    if (!posterUrl) {
+      setCroppedPoster(null);
+      return;
+    }
+    loadCroppedPosterDataUrl(posterUrl, TICKET_WIDTH, POSTER_HEIGHT).then((heroUrl) => {
+      if (!cancelled) setCroppedPoster(heroUrl);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [posterUrl]);
 
   useEffect(() => {
     if (showActions) {
@@ -22,56 +134,106 @@ export default function VerticalTicket({ booking, event, attendeeName, tierLabel
     }
   }, [showActions]);
 
+  const effectiveTicketId = ticketId || booking?.ticket_id || "";
+  const hasRealTicketId = Boolean(effectiveTicketId) && !isPreview;
+  const displayAttendee = (attendeeName || booking?.attendee_name || "Guest").trim() || "Guest";
+  const displayTier = tierLabel || booking?.tier_label || "Standard";
+  const displayPrice = price !== undefined ? Number(price) : Number(booking?.tier_price ?? 0);
+  const currency = booking?.currency || effectiveEvent?.currency || "XAF";
+  const admitCount = Math.max(1, tierSlotCount(displayTier));
+
+  const eventDate = effectiveEvent?.date ? new Date(effectiveEvent.date) : null;
+  const dateStr = eventDate ? formatLocalizedDate(effectiveEvent.date, "EEE, d MMM yyyy", lang) : "TBA";
+  const timeStr = eventDate ? formatLocalizedDate(effectiveEvent.date, "HH:mm", lang) : "TBA";
+  const eventTitle = effectiveEvent
+    ? getField(effectiveEvent, "title")
+    : (booking?.event_title ? translate(booking.event_title) : "Special Event");
+  const subtitle = effectiveEvent?.artist_or_movie ? translate(effectiveEvent.artist_or_movie) : "";
+  const venueText = [
+    effectiveEvent ? getField(effectiveEvent, "venue") : translate(booking?.venue || "TBA"),
+    effectiveEvent?.city ? translate(effectiveEvent.city) : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  // Match tier perks from event definition if available
+  const includedPerks = useMemo(() => {
+    const tiers = effectiveEvent?.ticket_tiers;
+    if (!Array.isArray(tiers) || tiers.length === 0) return [];
+    const tierNorm = displayTier.replace(/^\d+x\s*/i, "").trim().toLowerCase();
+    const match = tiers.find((tr) => (tr.label || "").trim().toLowerCase() === tierNorm);
+    if (!match) return [];
+    const perks = [];
+    if (match.headphones_included) perks.push(t.headphones || "Headphones");
+    if (match.seat_included) perks.push(t.seatBlanket || "Seat / Blanket");
+    if (match.snack_included) perks.push(t.popcornSnack || "Popcorn / Snack");
+    if (match.drink_included) perks.push(t.drink || "Drink");
+    if (Array.isArray(match.inclusions)) {
+      match.inclusions.forEach((inc) => {
+        if (!["Headphones", "Seat / Blanket", "Popcorn / Snack", "Drink"].includes(inc)) {
+          perks.push(translate(inc));
+        }
+      });
+    }
+    return perks.slice(0, 4);
+  }, [effectiveEvent, displayTier, t, translate]);
+
+  // Responsive scaling using true rendered height
   useEffect(() => {
     const handleResize = () => {
       if (!wrapperRef.current || !ticketRef.current) return;
       const parentWidth = wrapperRef.current.offsetWidth;
-      const nativeWidth = 340;
-      const nativeHeight = 640;
-      const scale = Math.min(parentWidth / nativeWidth, 1.2);
+      const naturalHeight = ticketRef.current.offsetHeight || 560;
+      const scale = Math.min(parentWidth / TICKET_WIDTH, 1);
       ticketRef.current.style.transform = `scale(${scale})`;
       ticketRef.current.style.transformOrigin = "top center";
-      wrapperRef.current.style.height = `${Math.ceil(nativeHeight * scale)}px`;
+      wrapperRef.current.style.height = `${Math.ceil(naturalHeight * scale)}px`;
     };
     handleResize();
     window.addEventListener("resize", handleResize);
-    const timer = setTimeout(handleResize, 100);
+    const timer = setTimeout(handleResize, 120);
     return () => {
       window.removeEventListener("resize", handleResize);
       clearTimeout(timer);
     };
-  }, [attendeeName, tierLabel, ticketId]);
+  }, [displayAttendee, displayTier, effectiveTicketId, croppedPoster, includedPerks.length]);
 
-  // Robust in-place capture without broken -9999px detached clone
-  const captureTicketCanvas = async () => {
+  const captureTicketCanvas = async (transparentBg = true) => {
     const el = ticketRef.current;
     if (!el) return null;
 
+    if (posterUrl && !croppedPoster) {
+      const heroUrl = await loadCroppedPosterDataUrl(posterUrl, TICKET_WIDTH, POSTER_HEIGHT);
+      if (heroUrl) setCroppedPoster(heroUrl);
+    }
+
     const savedTransform = el.style.transform;
     const savedTransformOrigin = el.style.transformOrigin;
+    const savedFilter = el.style.filter;
 
-    // Temporarily reset transform to full native resolution
     el.style.transform = "none";
-    el.style.transformOrigin = "initial";
+    el.style.transformOrigin = "top left";
+    el.style.filter = "none";
 
-    // Wait 2 animation frames + 150ms for browser reflow
     await new Promise((resolve) => {
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
-          setTimeout(resolve, 150);
+          setTimeout(resolve, 180);
         });
       });
     });
 
+    const captureHeight = el.offsetHeight || 560;
+
     try {
       const canvas = await html2canvas(el, {
-        scale: 2, // 680x1280 crisp mobile & desktop resolution
+        scale: 3, // 1068px ultra-sharp print-ready PNG
         useCORS: true,
         allowTaint: false,
-        backgroundColor: "#0a0a12",
+        backgroundColor: transparentBg ? null : "#111118",
         logging: false,
-        width: 340,
-        height: 640,
+        width: TICKET_WIDTH,
+        height: captureHeight,
         scrollX: 0,
         scrollY: 0,
       });
@@ -79,6 +241,7 @@ export default function VerticalTicket({ booking, event, attendeeName, tierLabel
     } finally {
       el.style.transform = savedTransform;
       el.style.transformOrigin = savedTransformOrigin;
+      el.style.filter = savedFilter;
     }
   };
 
@@ -96,10 +259,10 @@ export default function VerticalTicket({ booking, event, attendeeName, tierLabel
     setDownloading(true);
     setDownloadType("image");
 
-    const filename = `JNE-Ticket-${ticketId || "ticket"}.png`;
+    const filename = `JNE-Ticket-${effectiveTicketId || "ticket"}.png`;
 
     try {
-      const canvas = await captureTicketCanvas();
+      const canvas = await captureTicketCanvas(true);
       if (!canvas) throw new Error("Could not render ticket canvas");
 
       canvas.toBlob(async (blob) => {
@@ -111,7 +274,6 @@ export default function VerticalTicket({ booking, event, attendeeName, tierLabel
           return;
         }
 
-        // Check if Web Share API with files is available on mobile
         const file = new File([blob], filename, { type: "image/png" });
         if (
           navigator.canShare &&
@@ -121,7 +283,7 @@ export default function VerticalTicket({ booking, event, attendeeName, tierLabel
           try {
             await navigator.share({
               title: "JNE Events Ticket",
-              text: `Ticket for ${event?.title || "JNE Event"} (${ticketId})`,
+              text: `Ticket for ${eventTitle} (${effectiveTicketId})`,
               files: [file],
             });
             setDownloading(false);
@@ -156,207 +318,430 @@ export default function VerticalTicket({ booking, event, attendeeName, tierLabel
     setDownloadType("pdf");
 
     try {
-      const canvas = await captureTicketCanvas();
+      const canvas = await captureTicketCanvas(false);
       if (!canvas) throw new Error("Could not render ticket canvas");
 
       const dataUrl = canvas.toDataURL("image/png");
+      const pdfW = TICKET_WIDTH + 32;
+      const imgH = Math.round((canvas.height / canvas.width) * TICKET_WIDTH);
+      const pdfH = imgH + 32;
       const { jsPDF } = await import("jspdf");
-      const pdf = new jsPDF({ orientation: "portrait", unit: "px", format: [340, 640] });
-      pdf.addImage(dataUrl, "PNG", 0, 0, 340, 640, undefined, "FAST");
-      pdf.save(`JNE-Ticket-${ticketId || "ticket"}.pdf`);
+      const pdf = new jsPDF({ orientation: "portrait", unit: "px", format: [pdfW, pdfH] });
+      pdf.setFillColor(17, 17, 24);
+      pdf.rect(0, 0, pdfW, pdfH, "F");
+      pdf.addImage(dataUrl, "PNG", 16, 16, TICKET_WIDTH, imgH, undefined, "FAST");
+      pdf.save(`JNE-Ticket-${effectiveTicketId || "ticket"}.pdf`);
     } catch (err) {
       console.error("Failed to download PDF ticket", err);
-      alert("Could not generate PDF. Please use 'Save Image (PNG)' or take a screenshot.");
+      alert("Could not generate PDF. Please use 'Save Ticket Image (PNG)' or take a screenshot.");
     } finally {
       setDownloading(false);
       setDownloadType(null);
     }
   };
 
-  const effectiveEvent = event || booking?.event || null;
-  const eventDate = effectiveEvent?.date ? new Date(effectiveEvent.date) : null;
-  const dateStr = eventDate ? formatLocalizedDate(effectiveEvent.date, "EEE, MMM d yyyy", lang) : "TBA";
-  const timeStr = eventDate ? formatLocalizedDate(effectiveEvent.date, "HH:mm", lang) : "TBA";
-  const displayAttendee = attendeeName || booking?.attendee_name || "Guest";
-  const displayTier = tierLabel || booking?.tier_label || "Standard";
-  const displayId = ticketId || booking?.ticket_id || "JNE-PREVIEW-TICKET";
-
-  // Film strip holes — decorative perforations along left edge
-  const filmHoles = Array.from({ length: 10 });
-
   return (
-    <div className="flex flex-col items-center w-full max-w-[340px] mx-auto animate-in fade-in zoom-in-95 duration-300">
-      <div ref={wrapperRef} className="w-full relative flex justify-center" style={{ minHeight: "300px" }}>
-        {/* Native 340x640 ticket */}
+    <div className="flex flex-col items-center w-full max-w-[356px] mx-auto animate-in fade-in zoom-in-95 duration-300">
+      <div ref={wrapperRef} className="w-full relative flex justify-center">
+        {/* === MODERN PRINTED PHYSICAL TICKET (Eventbrite / Apple Wallet / Fever Style) === */}
         <div
           ref={ticketRef}
-          className="relative w-[340px] h-[640px] select-none shrink-0 overflow-hidden"
+          className="relative select-none shrink-0 flex flex-col"
           style={{
-            background: "linear-gradient(160deg, #0d0d18 0%, #0a0a12 100%)",
-            boxShadow: "0 32px 64px rgba(0,0,0,0.7), 0 0 0 1px rgba(212,175,55,0.15)",
-            borderRadius: "20px",
+            width: `${TICKET_WIDTH}px`,
+            backgroundColor: "transparent",
+            filter: "drop-shadow(0 22px 44px rgba(0, 0, 0, 0.55))",
+            fontFamily: "system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, sans-serif",
           }}
         >
-          {/* === FILM STRIP PERFORATIONS (left edge) === */}
-          <div className="absolute left-0 top-0 bottom-0 w-[22px] flex flex-col justify-around items-center z-30 py-3" style={{ background: "rgba(0,0,0,0.4)" }}>
-            {filmHoles.map((_, i) => (
-              <div
-                key={i}
-                className="w-[10px] h-[7px] rounded-sm"
-                style={{ background: "#0a0a12", border: "1px solid rgba(212,175,55,0.2)" }}
-              />
-            ))}
-          </div>
-
-          {/* Gold left border accent */}
-          <div className="absolute left-[22px] top-0 bottom-0 w-px" style={{ background: "linear-gradient(to bottom, rgba(212,175,55,0.5), rgba(212,175,55,0.1), rgba(212,175,55,0.5))" }} />
-
-          {/* === TOP: Event Poster Section === */}
-          <div className="absolute left-[23px] right-0 top-0 h-[230px] overflow-hidden">
-            {effectiveEvent?.image_url ? (
-              <img
-                src={effectiveEvent.image_url}
-                alt=""
-                crossOrigin="anonymous"
-                className="w-full h-full object-cover"
-              />
-            ) : (
-              <div className="w-full h-full" style={{ background: "linear-gradient(135deg, #1a0a2e 0%, #2d1b00 50%, #0a0a12 100%)" }} />
-            )}
-            {/* Gradient fade into body */}
-            <div className="absolute inset-0" style={{ background: "linear-gradient(to bottom, rgba(0,0,0,0.1) 0%, rgba(13,13,24,0.6) 70%, rgba(13,13,24,1) 100%)" }} />
-
-            {/* ADMIT ONE badge */}
+          {/* ─── TOP MAIN TICKET BODY (Full-Bleed Poster + Crisp White Cardstock) ─── */}
+          <div
+            style={{
+              backgroundColor: "#ffffff",
+              borderRadius: "18px 18px 0 0",
+              overflow: "hidden",
+            }}
+          >
+            {/* Full-bleed edge-to-edge event artwork */}
             <div
-              className="absolute top-3 right-3 px-2.5 py-1 text-[9px] font-black tracking-[0.2em] uppercase"
               style={{
-                background: "linear-gradient(135deg, #d4af37, #f5d96b, #b8940a)",
-                color: "#0a0a12",
-                borderRadius: "4px",
-                letterSpacing: "0.2em",
+                position: "relative",
+                width: `${TICKET_WIDTH}px`,
+                height: `${POSTER_HEIGHT}px`,
+                backgroundColor: "#181825",
+                overflow: "hidden",
               }}
             >
-              ADMIT ONE
-            </div>
-          </div>
+              {croppedPoster ? (
+                <img
+                  src={croppedPoster}
+                  alt=""
+                  style={{ width: `${TICKET_WIDTH}px`, height: `${POSTER_HEIGHT}px`, display: "block" }}
+                />
+              ) : posterUrl ? (
+                <div
+                  style={{
+                    position: "absolute",
+                    inset: 0,
+                    backgroundImage: `url("${posterUrl}")`,
+                    backgroundSize: "cover",
+                    backgroundPosition: "center 35%",
+                  }}
+                />
+              ) : (
+                <div
+                  style={{
+                    position: "absolute",
+                    inset: 0,
+                    background: "linear-gradient(135deg, #4c1d95 0%, #1e1b4b 60%, #111827 100%)",
+                  }}
+                />
+              )}
 
-          {/* === MIDDLE: Title & Info Body === */}
-          <div className="absolute left-[23px] right-0 top-[190px] px-5 pt-2 pb-0">
-            {/* JNE branding tag */}
-            <div className="flex items-center gap-1.5 mb-2">
-              <div className="w-1 h-1 rounded-full" style={{ background: "#d4af37" }} />
-              <span className="text-[8px] font-bold tracking-[0.25em] uppercase" style={{ color: "#d4af37" }}>
-                JNE Events
-              </span>
-            </div>
-
-            {/* Event Title */}
-            <h2 className="text-white font-black text-[18px] leading-tight tracking-tight mb-3" style={{ textShadow: "0 2px 8px rgba(0,0,0,0.8)" }}>
-              {effectiveEvent ? getField(effectiveEvent, "title") : (booking?.event_title ? translate(booking.event_title) : "Special Event")}
-            </h2>
-
-            {/* Tier Badge */}
-            <div
-              className="inline-flex items-center gap-1.5 px-3 py-1 mb-4 text-[10px] font-bold tracking-wider uppercase rounded-full"
-              style={{ background: "rgba(212,175,55,0.12)", border: "1px solid rgba(212,175,55,0.3)", color: "#d4af37" }}
-            >
-              {translate(displayTier)}
-            </div>
-
-            {/* Info grid */}
-            <div className="grid grid-cols-2 gap-x-3 gap-y-3 mb-3">
-              <div>
-                <p className="text-[8px] font-bold tracking-widest uppercase mb-0.5" style={{ color: "rgba(212,175,55,0.5)" }}>{t.date || "Date"}</p>
-                <p className="text-white text-[11px] font-bold leading-tight">{dateStr}</p>
-              </div>
-              <div>
-                <p className="text-[8px] font-bold tracking-widest uppercase mb-0.5" style={{ color: "rgba(212,175,55,0.5)" }}>{t.time || "Time"}</p>
-                <p className="text-white text-[11px] font-bold">{timeStr}</p>
-              </div>
-              <div className="col-span-2">
-                <p className="text-[8px] font-bold tracking-widest uppercase mb-0.5" style={{ color: "rgba(212,175,55,0.5)" }}>{t.location || "Venue"}</p>
-                <p className="text-white text-[11px] font-bold leading-tight">
-                  {effectiveEvent ? getField(effectiveEvent, "venue") : translate(booking?.venue || "TBA")}{effectiveEvent?.city ? `, ${translate(effectiveEvent.city)}` : ""}
-                </p>
-              </div>
-            </div>
-
-            {/* Attendee row */}
-            <div
-              className="flex items-center gap-2.5 px-3 py-2.5 rounded-xl"
-              style={{ background: "rgba(255,255,255,0.04)", border: "1px solid rgba(212,175,55,0.12)" }}
-            >
+              {/* Subtle top vignette only for brand & admit pills */}
               <div
-                className="w-7 h-7 rounded-full flex items-center justify-center shrink-0 font-black text-xs"
-                style={{ background: "linear-gradient(135deg, #d4af37, #b8940a)", color: "#0a0a12" }}
-              >
-                {displayAttendee.charAt(0).toUpperCase()}
-              </div>
-              <div>
-                <p className="text-[8px] font-bold tracking-widest uppercase" style={{ color: "rgba(212,175,55,0.5)" }}>{t.attendee || "Attendee"}</p>
-                <p className="text-white text-[11px] font-bold mt-0.5">{displayAttendee}</p>
-              </div>
-            </div>
-          </div>
-
-          {/* === TEAR LINE === */}
-          <div className="absolute left-[23px] right-0 flex items-center" style={{ top: "440px" }}>
-            {/* Left notch bite */}
-            <div className="absolute left-[-10px] w-[20px] h-[20px] rounded-full z-20" style={{ background: "#0a0a12", border: "1px solid rgba(212,175,55,0.2)" }} />
-            {/* Dashed gold line */}
-            <div className="w-full mx-2" style={{ borderTop: "1.5px dashed rgba(212,175,55,0.25)" }} />
-            {/* Right notch bite */}
-            <div className="absolute right-[-10px] w-[20px] h-[20px] rounded-full z-20" style={{ background: "#0a0a12", border: "1px solid rgba(212,175,55,0.2)" }} />
-          </div>
-
-          {/* === BOTTOM STUB: QR + Ticket ID === */}
-          <div className="absolute left-[23px] right-0 flex items-center justify-between px-5" style={{ top: "452px", bottom: "0" }}>
-            <div className="flex-1 pr-3 min-w-0">
-              <p className="text-[8px] font-bold tracking-widest uppercase mb-1.5" style={{ color: "rgba(212,175,55,0.5)" }}>Ticket ID</p>
-              <p className="font-mono text-[9px] text-white/70 break-all leading-relaxed">{displayId}</p>
-
-              {/* Mini barcode lines decorative */}
-              <div className="flex gap-px mt-3">
-                {[3,1,4,1,5,2,3,1,2,4,1,3,2,5,1,3,4].map((h, i) => (
-                  <div
-                    key={i}
-                    style={{ width: "2px", height: `${h * 4}px`, background: i % 3 === 0 ? "rgba(212,175,55,0.6)" : "rgba(255,255,255,0.2)", borderRadius: "1px" }}
-                  />
-                ))}
-              </div>
-            </div>
-
-            {/* QR Code */}
-            <div className="shrink-0 p-2 rounded-xl" style={{ background: "#ffffff" }}>
-              <QRCodeSVG
-                value={displayId}
-                size={82}
-                level="H"
-                includeMargin={false}
-                fgColor="#0a0a12"
-                bgColor="#ffffff"
+                style={{
+                  position: "absolute",
+                  inset: 0,
+                  background: "linear-gradient(180deg, rgba(9,9,14,0.52) 0%, rgba(9,9,14,0.08) 45%, rgba(9,9,14,0) 100%)",
+                }}
               />
+
+              {/* Top-left Brand Tag */}
+              <div
+                style={{
+                  position: "absolute",
+                  top: "12px",
+                  left: "14px",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "6px",
+                  backgroundColor: "rgba(9, 9, 14, 0.78)",
+                  color: "#ffffff",
+                  padding: "4px 10px",
+                  borderRadius: "999px",
+                  fontSize: "9.5px",
+                  fontWeight: 800,
+                  letterSpacing: "0.14em",
+                  textTransform: "uppercase",
+                }}
+              >
+                <span
+                  style={{
+                    width: "6px",
+                    height: "6px",
+                    borderRadius: "50%",
+                    backgroundColor: "#8b5cf6",
+                    display: "inline-block",
+                  }}
+                />
+                JNE EVENTS
+              </div>
+
+              {/* Top-right ADMIT Count Pill */}
+              <div
+                style={{
+                  position: "absolute",
+                  top: "12px",
+                  right: "14px",
+                  backgroundColor: "#ffffff",
+                  color: "#09090b",
+                  padding: "4px 10px",
+                  borderRadius: "999px",
+                  fontSize: "9.5px",
+                  fontWeight: 900,
+                  letterSpacing: "0.12em",
+                  textTransform: "uppercase",
+                }}
+              >
+                ADMIT {admitCount}
+              </div>
+            </div>
+
+            {/* Clean Editorial Ticket Face (No nested boxes — crisp open paper layout) */}
+            <div style={{ padding: "16px 20px 10px 20px", backgroundColor: "#ffffff" }}>
+              {/* Ticket Tier Eyebrow */}
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "8px",
+                  marginBottom: "4px",
+                }}
+              >
+                <span
+                  style={{
+                    color: "#6d28d9",
+                    fontSize: "10px",
+                    fontWeight: 800,
+                    letterSpacing: "0.12em",
+                    textTransform: "uppercase",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {translate(displayTier)}
+                </span>
+                <span
+                  style={{
+                    color: hasRealTicketId ? "#059669" : "#71717a",
+                    fontSize: "9.5px",
+                    fontWeight: 800,
+                    letterSpacing: "0.1em",
+                    textTransform: "uppercase",
+                    flexShrink: 0,
+                  }}
+                >
+                  {hasRealTicketId ? "● CONFIRMED" : "PREVIEW"}
+                </span>
+              </div>
+
+              {/* Bold Display Event Title */}
+              <h2
+                style={{
+                  color: "#09090b",
+                  fontSize: "20px",
+                  fontWeight: 800,
+                  lineHeight: 1.18,
+                  letterSpacing: "-0.025em",
+                  margin: 0,
+                }}
+              >
+                {eventTitle}
+              </h2>
+
+              {subtitle && (
+                <p
+                  style={{
+                    color: "#52525b",
+                    fontSize: "12px",
+                    fontWeight: 500,
+                    marginTop: "3px",
+                    marginBottom: 0,
+                  }}
+                >
+                  {subtitle}
+                </p>
+              )}
+
+              {/* Crisp Hairline Divider */}
+              <div style={{ height: "1px", backgroundColor: "#e4e4e7", margin: "12px 0" }} />
+
+              {/* Open Boarding-Pass Style Metadata Rows */}
+              <div style={{ display: "grid", gridTemplateColumns: "1.35fr 0.85fr", gap: "10px 14px" }}>
+                <div>
+                  <div style={{ color: "#71717a", fontSize: "8.5px", fontWeight: 700, letterSpacing: "0.12em", textTransform: "uppercase" }}>
+                    {t.date || "DATE"}
+                  </div>
+                  <div style={{ color: "#09090b", fontSize: "13px", fontWeight: 700, marginTop: "2px" }}>
+                    {dateStr}
+                  </div>
+                </div>
+
+                <div>
+                  <div style={{ color: "#71717a", fontSize: "8.5px", fontWeight: 700, letterSpacing: "0.12em", textTransform: "uppercase" }}>
+                    {t.time || "TIME"}
+                  </div>
+                  <div style={{ color: "#09090b", fontSize: "13px", fontWeight: 700, marginTop: "2px" }}>
+                    {timeStr}
+                  </div>
+                </div>
+
+                <div style={{ gridColumn: "1 / -1" }}>
+                  <div style={{ color: "#71717a", fontSize: "8.5px", fontWeight: 700, letterSpacing: "0.12em", textTransform: "uppercase" }}>
+                    {t.location || "VENUE"}
+                  </div>
+                  <div style={{ color: "#09090b", fontSize: "12.5px", fontWeight: 600, marginTop: "2px", lineHeight: 1.28 }}>
+                    {venueText || "TBA"}
+                  </div>
+                </div>
+
+                <div>
+                  <div style={{ color: "#71717a", fontSize: "8.5px", fontWeight: 700, letterSpacing: "0.12em", textTransform: "uppercase" }}>
+                    {t.ticketAttendeeLabel || "TICKET HOLDER"}
+                  </div>
+                  <div
+                    style={{
+                      color: "#09090b",
+                      fontSize: "13.5px",
+                      fontWeight: 700,
+                      marginTop: "2px",
+                      wordBreak: "break-word",
+                      lineHeight: 1.2,
+                    }}
+                  >
+                    {displayAttendee}
+                  </div>
+                </div>
+
+                <div>
+                  <div style={{ color: "#71717a", fontSize: "8.5px", fontWeight: 700, letterSpacing: "0.12em", textTransform: "uppercase" }}>
+                    PRICE
+                  </div>
+                  <div style={{ color: "#09090b", fontSize: "13px", fontWeight: 800, marginTop: "2px" }}>
+                    {displayPrice > 0 ? `${displayPrice.toLocaleString()} ${currency}` : "FREE"}
+                  </div>
+                </div>
+              </div>
+
+              {/* Subtle Included Perks Line (if configured on tier) */}
+              {includedPerks.length > 0 && (
+                <div className="flex flex-wrap gap-1.5" style={{ marginTop: "11px" }}>
+                  {includedPerks.map((perk, idx) => (
+                    <span
+                      key={idx}
+                      style={{
+                        backgroundColor: "#f4f4f6",
+                        color: "#3f3f46",
+                        fontSize: "9.5px",
+                        fontWeight: 600,
+                        padding: "3px 8px",
+                        borderRadius: "999px",
+                      }}
+                    >
+                      {perk}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
 
-          {/* Gold bottom border accent */}
-          <div className="absolute left-[23px] right-0 bottom-0 h-px" style={{ background: "linear-gradient(to right, rgba(212,175,55,0.5), rgba(212,175,55,0.1))" }} />
+          {/* ─── TRUE DIE-CUT CONCAVE SEMICIRCULAR NOTCHES & TEAR PERFORATION ─── */}
+          <HorizontalNotchBridge width={TICKET_WIDTH} topColor="#ffffff" bottomColor="#f7f7fa" />
+
+          {/* ─── BOTTOM TEAR-OFF GATE SCAN STUB ─── */}
+          <div
+            style={{
+              backgroundColor: "#f7f7fa",
+              borderRadius: "0 0 18px 18px",
+              padding: "6px 20px 18px 20px",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "14px",
+            }}
+          >
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div
+                style={{
+                  color: "#71717a",
+                  fontSize: "8.5px",
+                  fontWeight: 700,
+                  letterSpacing: "0.12em",
+                  textTransform: "uppercase",
+                }}
+              >
+                {hasRealTicketId ? "TICKET ID · SCAN AT ENTRY" : "ENTRY PASS"}
+              </div>
+              <div
+                style={{
+                  color: hasRealTicketId ? "#09090b" : "#71717a",
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                  fontSize: "11.5px",
+                  fontWeight: 800,
+                  letterSpacing: "0.04em",
+                  marginTop: "3px",
+                  wordBreak: "break-all",
+                }}
+              >
+                {hasRealTicketId ? effectiveTicketId : "ISSUED ON PAYMENT"}
+              </div>
+
+              <div style={{ marginTop: "9px" }}>
+                <TicketBarcode
+                  value={hasRealTicketId ? effectiveTicketId : `${eventTitle}-${displayAttendee}`}
+                  width={184}
+                  height={28}
+                />
+              </div>
+
+              <div
+                style={{
+                  color: "#a1a1aa",
+                  fontSize: "8px",
+                  fontWeight: 500,
+                  marginTop: "6px",
+                }}
+              >
+                Single entry · jneevents.bookontransapp.com
+              </div>
+            </div>
+
+            {/* Clean QR code directly on ticket paper OR minimal locked preview */}
+            {hasRealTicketId ? (
+              <div
+                className="shrink-0"
+                style={{
+                  backgroundColor: "#ffffff",
+                  padding: "7px",
+                  borderRadius: "10px",
+                  border: "1px solid #e4e4e7",
+                }}
+              >
+                <QRCodeSVG
+                  value={effectiveTicketId}
+                  size={88}
+                  level="H"
+                  includeMargin={false}
+                  fgColor="#09090b"
+                  bgColor="#ffffff"
+                />
+              </div>
+            ) : (
+              <div
+                className="shrink-0 flex flex-col items-center justify-center text-center"
+                style={{
+                  width: "100px",
+                  height: "100px",
+                  borderRadius: "10px",
+                  backgroundColor: "#ffffff",
+                  border: "1.5px dashed #d4d4dc",
+                  padding: "8px",
+                }}
+              >
+                <Lock className="w-4 h-4 mb-1.5" style={{ color: "#71717a" }} />
+                <span
+                  style={{
+                    color: "#27272a",
+                    fontSize: "8.5px",
+                    fontWeight: 800,
+                    letterSpacing: "0.06em",
+                    textTransform: "uppercase",
+                  }}
+                >
+                  QR Code
+                </span>
+                <span
+                  style={{
+                    color: "#71717a",
+                    fontSize: "7.5px",
+                    fontWeight: 500,
+                    marginTop: "2px",
+                    lineHeight: 1.25,
+                  }}
+                >
+                  Unlocks after payment
+                </span>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
       {/* Action buttons */}
       {showActions && (
         <div ref={actionsRef} className="w-full flex flex-col gap-2.5 mt-6 z-10">
-          {/* Option 1: Save Image (PNG) - best for mobile and instant camera roll */}
           <button
             onClick={downloadImage}
             disabled={downloading}
-            className="w-full py-3.5 rounded-2xl text-sm font-bold flex items-center justify-center gap-2 transition-all disabled:opacity-70 text-[#0a0a12] cursor-pointer"
-            style={{ background: "linear-gradient(135deg, #d4af37, #f5d96b, #b8940a)", boxShadow: "0 8px 24px rgba(212,175,55,0.3)" }}
+            className="w-full py-3.5 rounded-2xl text-sm font-bold flex items-center justify-center gap-2 transition-all disabled:opacity-70 text-white bg-violet-600 hover:bg-violet-500 shadow-lg shadow-violet-600/25 cursor-pointer"
           >
             {downloading && downloadType === "image" ? (
               <>
-                <Loader2 className="w-4 h-4 animate-spin text-[#0a0a12]" />
+                <Loader2 className="w-4 h-4 animate-spin text-white" />
                 <span>Saving Ticket Image...</span>
               </>
             ) : (
@@ -367,7 +752,6 @@ export default function VerticalTicket({ booking, event, attendeeName, tierLabel
             )}
           </button>
 
-          {/* Option 2: Download PDF */}
           <button
             onClick={downloadPDF}
             disabled={downloading}
@@ -380,14 +764,14 @@ export default function VerticalTicket({ booking, event, attendeeName, tierLabel
               </>
             ) : (
               <>
-                <FileText className="w-3.5 h-3.5 text-amber-400" />
+                <FileText className="w-3.5 h-3.5 text-violet-400" />
                 <span>Download PDF Format</span>
               </>
             )}
           </button>
 
           <p className="text-[11px] text-white/40 text-center mt-1">
-            Tip: You can also take a screenshot of this ticket to show at the door.
+            Tip: You can also take a screenshot of this ticket to scan at the gate.
           </p>
 
           {showDone && onDone && (

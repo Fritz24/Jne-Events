@@ -28,7 +28,11 @@ export default function Home() {
 
   const now = new Date();
   const upcomingEvents = events
-    .filter((e) => (e.status === "upcoming" || !e.status) && new Date(e.date) >= now)
+    .filter(
+      (e) =>
+        (e.status === "upcoming" || e.status === "ongoing" || e.status === "sold_out" || !e.status) &&
+        new Date(e.date) >= now
+    )
     .sort((a, b) => new Date(a.date) - new Date(b.date));
 
   // 1. Events happening this weekend (Friday - Sunday)

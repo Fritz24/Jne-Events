@@ -9,6 +9,7 @@ import { useLang } from "@/lib/LanguageContext";
 import SEO from "../components/common/SEO";
 import { useSearchParams } from "react-router-dom";
 import { getCachedEvents, saveCachedEvents } from "@/utils/eventsCache";
+import { remainingSlots } from "@/utils/ticketCount";
 
 export default function Events() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -55,13 +56,13 @@ export default function Events() {
   });
 
   const { data: bookings = [] } = useQuery({
-    queryKey: ["bookings"],
+    queryKey: ["event_slot_bookings"],
     queryFn: async () => {
       const { data, error } = await supabase
         .from('jne_bookings')
-        .select('*')
-        .order('created_date', { ascending: false })
-        .limit(200);
+        .select('id, event_id, tier_label, status')
+        .not('status', 'in', '("cancelled","failed")')
+        .limit(2000);
       if (error) throw error;
       return data || [];
     },
@@ -121,7 +122,7 @@ export default function Events() {
   const now = new Date();
   const upcoming = filtered
     .filter(e =>
-      (e.status === "upcoming" || e.status === "ongoing" || !e.status) &&
+      (e.status === "upcoming" || e.status === "ongoing" || e.status === "sold_out" || !e.status) &&
       (e.date ? new Date(e.date) >= now : true)
     )
     .sort((a, b) => new Date(a.date) - new Date(b.date));
@@ -161,7 +162,11 @@ export default function Events() {
           "url": window.location.href,
           "price": event.ticket_tiers?.length ? Math.min(...event.ticket_tiers.map(t => Number(t.price) || 0)) : (Number(event.price) || 0),
           "priceCurrency": event.currency || "XAF",
-          "availability": event.status === "sold_out" ? "https://schema.org/SoldOut" : "https://schema.org/InStock"
+          "availability":
+            event.status === "sold_out" ||
+            remainingSlots(bookings.filter(b => b.event_id === event.id), event.capacity || 50) === 0
+              ? "https://schema.org/SoldOut"
+              : "https://schema.org/InStock"
         },
         "performer": {
           "@type": "Person",

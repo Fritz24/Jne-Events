@@ -1,5 +1,5 @@
 // Renders a simple Code-128-style visual barcode from a string (no external lib needed)
-export default function Barcode({ value, width = 180, height = 40, color = "white" }) {
+export default function Barcode({ value, width = 180, height = 40, color = "white", showText = true }) {
   // Generate a deterministic bar pattern from the string
   const bars = [];
   let seed = 0;
@@ -35,9 +35,11 @@ export default function Barcode({ value, width = 180, height = 40, color = "whit
           ) : null
         ))}
       </svg>
-      <span style={{ color: color === "white" ? "rgba(255,255,255,0.5)" : "rgba(0,0,0,0.5)", fontSize: "9px", fontFamily: "monospace", letterSpacing: "1px" }}>
-        {value}
-      </span>
+      {showText && (
+        <span style={{ color: color === "white" ? "rgba(255,255,255,0.5)" : "rgba(0,0,0,0.5)", fontSize: "9px", fontFamily: "monospace", letterSpacing: "1px" }}>
+          {value}
+        </span>
+      )}
     </div>
   );
 }
