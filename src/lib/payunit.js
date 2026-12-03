@@ -207,7 +207,19 @@ export function formatPayunitError(rawMessage, { lang = "en", concise = false } 
       : "The payment gateway is temporarily unavailable. No money was deducted — please try again in a minute.";
   }
 
-  // 2. Insufficient balance / Orange Money residual minimum balance / MTN low balance
+  // 2. MTN MoMo combined catch-all ("Low balance, payee limit reached or not allowed")
+  // MTN returns this single message for insufficient funds, daily/wallet limits, OR invalid/unregistered/restricted wallets.
+  if (
+    lower.includes("low balance") &&
+    (lower.includes("limit") || lower.includes("not allowed"))
+  ) {
+    if (concise) return "MTN: Low balance, limit reached, or account not allowed";
+    return lang === "fr"
+      ? "MTN MoMo a refusé ce paiement : solde insuffisant, plafond journalier atteint, ou ce numéro n'est pas autorisé/actif sur MTN MoMo. Vérifiez votre solde, vos limites et le numéro, puis réessayez."
+      : "MTN MoMo declined this payment: insufficient balance, wallet/daily limit reached, or this number is not active/allowed for MoMo payments. Please check your number, balance, and wallet limits, then try again.";
+  }
+
+  // 3. Insufficient balance / Orange Money residual minimum balance / MTN low balance
   if (
     lower.includes("residual minimum balance") ||
     lower.includes("insufficient") ||
@@ -218,8 +230,8 @@ export function formatPayunitError(rawMessage, { lang = "en", concise = false } 
   ) {
     if (concise) return "Insufficient Mobile Money balance";
     return lang === "fr"
-      ? "Solde Mobile Money insuffisant. Orange Money / MTN exige un solde légèrement supérieur au total affiché (frais opérateur et solde minimum requis). Ajoutez une petite marge (~500–1 000 XAF) et réessayez."
-      : "Insufficient Mobile Money balance. Orange Money / MTN requires a slightly higher balance than the displayed total to cover operator fees and minimum wallet balance. Please top up a small extra buffer (~500–1,000 XAF) and try again.";
+      ? "Solde Mobile Money insuffisant. Vérifiez que votre compte couvre le montant total affiché, puis réessayez."
+      : "Insufficient Mobile Money balance. Please make sure your wallet covers the total shown and try again.";
   }
 
   // 3. Wallet limit reached / transaction not allowed

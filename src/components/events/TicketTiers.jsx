@@ -457,7 +457,8 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
       let notifyUrlStr = "";
       if (returnUrl.hostname === "localhost" || returnUrl.hostname === "127.0.0.1") {
         returnUrl.protocol = "https:";
-        returnUrl.host = "jneevents.bookontransapp.com";
+        returnUrl.hostname = "jneevents.bookontransapp.com";
+        returnUrl.port = "";
         returnUrlStr = returnUrl.toString();
         notifyUrlStr = "https://jneevents.bookontransapp.com/api/payunit-webhook";
       } else {
@@ -1196,13 +1197,6 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
                                  }
                                  return null;
                                })()}
-                               {selectedGateway === "CM_ORANGE" && (
-                                 <p className="mt-2 text-[11px] text-white/45 leading-relaxed">
-                                   {lang === "fr"
-                                     ? "Astuce Orange Money : assurez-vous d'avoir une petite marge au-dessus du total pour le solde minimum requis par Orange."
-                                     : "Orange Money tip: keep a small extra buffer above the total for Orange Money's minimum wallet balance requirement."}
-                                 </p>
-                               )}
                              </div>
                            )}
                          </>
@@ -1351,8 +1345,18 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
                   <>
                     <span className="hidden md:inline text-[11px] text-white/40 font-semibold tracking-wide">Powered by JNE Events</span>
                     
-                    {/* Mobile Viewports: Stack buttons vertically in Left Panel sticky footer */}
+                    {/* Mobile Viewports: Show total + fee transparency above Check out button */}
                     <div className="flex flex-col w-full gap-3 md:hidden">
+                      {totalTickets > 0 && (
+                        <div className="flex items-center justify-between text-xs px-1">
+                          <span className="text-white/50">
+                            Total{serviceFee > 0 ? ` (incl. ${serviceFee.toLocaleString()} ${currency} ${t.serviceFee || "fee"})` : ""}
+                          </span>
+                          <span className="font-mono font-extrabold text-sm text-amber-400">
+                            {totalPrice.toLocaleString()} {currency}
+                          </span>
+                        </div>
+                      )}
                       <button
                         onClick={() => setCheckoutStep("billing")}
                         disabled={totalTickets === 0}
@@ -1506,11 +1510,11 @@ export default function TicketTiers({ event, compact = false, showMobileMoney = 
                   </div>
                   
                   <VerticalTicket
-                    booking={finalBooking}
+                    booking={checkoutStep === "success" ? finalBooking : null}
                     event={event}
                     attendeeName={attendeeName}
                     tierLabel={tiers.find((_, i) => quantities[i] > 0)?.label}
-                    ticketId={finalBooking?.ticket_id}
+                    ticketId={checkoutStep === "success" ? finalBooking?.ticket_id : undefined}
                     showActions={checkoutStep === "success"}
                     showDone={false}
                     onDone={() => {

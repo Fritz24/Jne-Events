@@ -46,24 +46,46 @@ export default async function handler(req, res) {
     });
   }
 
+  const RETRYABLE_STATUSES = new Set([502, 503, 504, 520, 521, 522, 523, 524]);
+  const maxAttempts = 3;
+
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 15000);
+    let upstream;
+    let text = "";
 
-    const upstream = await fetch(`${baseUrl}/api/gateway/paymentstatus/${encodeURIComponent(transactionId)}`, {
-      method: "GET",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": authHeader,
-        "x-api-key": apiKey,
-        "mode": mode
-      },
-      signal: controller.signal
-    });
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 10000);
 
-    clearTimeout(timeout);
+      try {
+        upstream = await fetch(`${baseUrl}/api/gateway/paymentstatus/${encodeURIComponent(transactionId)}`, {
+          method: "GET",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": authHeader,
+            "x-api-key": apiKey,
+            "mode": mode
+          },
+          signal: controller.signal
+        });
+        clearTimeout(timeout);
 
-    const text = await upstream.text();
+        text = await upstream.text();
+        if (RETRYABLE_STATUSES.has(upstream.status) && attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 1000 * attempt));
+          continue;
+        }
+        break;
+      } catch (fetchErr) {
+        clearTimeout(timeout);
+        if (attempt < maxAttempts && fetchErr.name !== "AbortError") {
+          await new Promise((r) => setTimeout(r, 1000 * attempt));
+          continue;
+        }
+        throw fetchErr;
+      }
+    }
+
     let data;
     try {
       data = text ? JSON.parse(text) : {};

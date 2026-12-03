@@ -48,26 +48,50 @@ export default async function handler(req, res) {
     authHeaderLength: authHeader.length
   });
 
+  const RETRYABLE_STATUSES = new Set([502, 503, 504, 520, 521, 522, 523, 524]);
+  const maxAttempts = 3;
+
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 25000); // 25 second timeout
+    let upstream;
+    let text = "";
 
-    const upstream = await fetch(`${baseUrl}/api/gateway/initialize`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": authHeader,
-        "x-api-key": apiKey,
-        "mode": mode
-      },
-      body: JSON.stringify(body),
-      signal: controller.signal
-    });
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 12000);
 
-    clearTimeout(timeout);
+      try {
+        upstream = await fetch(`${baseUrl}/api/gateway/initialize`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": authHeader,
+            "x-api-key": apiKey,
+            "mode": mode
+          },
+          body: JSON.stringify(body),
+          signal: controller.signal
+        });
+        clearTimeout(timeout);
 
-    const text = await upstream.text();
-    console.log("PayUnit Initialize Response:", upstream.status, text.substring(0, 500));
+        text = await upstream.text();
+        console.log(`PayUnit Initialize Response (attempt ${attempt}):`, upstream.status, text.substring(0, 500));
+
+        if (RETRYABLE_STATUSES.has(upstream.status) && attempt < maxAttempts) {
+          console.warn(`PayUnit Initialize transient HTTP ${upstream.status}, retrying (attempt ${attempt + 1}/${maxAttempts})...`);
+          await new Promise((r) => setTimeout(r, 1200 * attempt));
+          continue;
+        }
+        break;
+      } catch (fetchErr) {
+        clearTimeout(timeout);
+        if (attempt < maxAttempts && fetchErr.name !== "AbortError") {
+          console.warn(`PayUnit Initialize network error (${fetchErr.message}), retrying (attempt ${attempt + 1}/${maxAttempts})...`);
+          await new Promise((r) => setTimeout(r, 1200 * attempt));
+          continue;
+        }
+        throw fetchErr;
+      }
+    }
 
     let data;
     try {

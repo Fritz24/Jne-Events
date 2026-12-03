@@ -63,25 +63,44 @@ export default async function handler(req, res) {
   });
 
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 20000); // 20 second timeout
+    let upstream;
+    let text = "";
+    const maxAttempts = 2;
 
-    const upstream = await fetch(`${baseUrl}/api/gateway/makepayment`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": authHeader,
-        "x-api-key": apiKey,
-        "mode": mode
-      },
-      body: JSON.stringify(body),
-      signal: controller.signal
-    });
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 18000);
 
-    clearTimeout(timeout);
+      try {
+        upstream = await fetch(`${baseUrl}/api/gateway/makepayment`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": authHeader,
+            "x-api-key": apiKey,
+            "mode": mode
+          },
+          body: JSON.stringify(body),
+          signal: controller.signal
+        });
+        clearTimeout(timeout);
 
-    const text = await upstream.text();
-    console.log("PayUnit MakePayment Response:", upstream.status, text.substring(0, 500));
+        text = await upstream.text();
+        console.log(`PayUnit MakePayment Response (attempt ${attempt}):`, upstream.status, text.substring(0, 500));
+
+        // Only retry HTTP 521 (Cloudflare origin connection refused — request never reached PayUnit)
+        // Never retry 504/timeout/500 to avoid duplicate USSD prompts
+        if (upstream.status === 521 && attempt < maxAttempts) {
+          console.warn("PayUnit MakePayment received HTTP 521 (origin unreachable), retrying once...");
+          await new Promise((r) => setTimeout(r, 1500));
+          continue;
+        }
+        break;
+      } catch (fetchErr) {
+        clearTimeout(timeout);
+        throw fetchErr;
+      }
+    }
 
     let data;
     try {
